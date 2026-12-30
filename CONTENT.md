@@ -137,8 +137,9 @@ On Windows the library may need to do one of these, and does none of them withou
 
 A program without a console, such as a service or a window application, therefore has to start with
 `-Ddocker.allow.system.changes=true`, or call `System.setProperty("docker.allow.system.changes", "true")` once its user
-agreed. Where a change is needed and nobody agreed, the call fails, and the message says what to set or what to run
-yourself.
+agreed. That holds for an elevated service too: up to 1.3.0 it enabled the Windows Containers feature without asking, and
+now `start()` fails without consent while that feature is off. Where a change is needed and nobody agreed, the call
+fails, and the message says what to set or what to run yourself.
 
 `-Ddocker.auto.setup=false` still means never, whatever else is set, and silences the question that otherwise comes on
 every `start()` when Docker is already installed in WSL2. `-Ddocker.auto.setup=true` is not a consent: it is
@@ -152,7 +153,8 @@ If nobody agrees to use the Docker already installed in WSL2, the library starts
 Docker's images and containers are not visible, and logs a warning. It does so only while that Docker is stopped. While it
 runs, `start()` fails and says what to set, because a second daemon would cut that Docker's containers off the network. It
 also fails when you agreed but that Docker cannot be used: when `socat` is missing and `apt-get` cannot install it, or
-when port 2375 is taken.
+when another program has port 2375. A Docker in WSL2 that listens on port 2375 itself (`hosts` in its `daemon.json`) is
+used as it is, without a question, and `stop()` leaves it alone.
 
 ## Settings
 

@@ -11,6 +11,7 @@ class TestProvider extends WindowsDockerProvider {
     boolean daemonAnswers = true;
     boolean ownDaemonAnswers;
     String foreignInfo = "";
+    String infoOnForwardedPort = "";
     int preferredPort = 2500;
     final Set<Integer> takenPorts = new HashSet<>();
     int interruptedPause;
@@ -47,6 +48,9 @@ class TestProvider extends WindowsDockerProvider {
 
     @Override
     String readInfo(int port) {
+        if (port == 2375) {
+            return infoOnForwardedPort;
+        }
         if (takenPorts.contains(port)) {
             return foreignInfo;
         }
