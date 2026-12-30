@@ -1160,8 +1160,9 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     /**
-     * Needs root, since dockerd made most of what is in there. Leaves everything when the daemon still
-     * runs, and what is mounted below the directory in any case.
+     * Needs root, since dockerd made most of what is in there. A dockerd that ended while it started leaves
+     * its data directory mounted on itself. Leaves everything when the daemon still runs, and what else is
+     * mounted below the directory in any case.
      */
     private void removeWslInstanceDirectory() {
         String directory = wslInstanceDirectory;
@@ -1176,7 +1177,8 @@ public class WindowsDockerProvider extends DockerProvider {
         }
         String isRunning = "pgrep -f " + daemonPattern() + " >/dev/null";
         String result = runWslCommandAsRoot("for n in 1 2 3 4 5; do " + isRunning + " || break; sleep 1; done; "
-                + isRunning + " || rm -rf --one-file-system -- " + quoteForBash(directory) + " " + wslLogFile(), 120);
+                + isRunning + " || { umount " + quoteForBash(directory + "/data") + " 2>/dev/null; rm -rf --one-file-system -- "
+                + quoteForBash(directory) + " " + wslLogFile() + "; }", 120);
         if (!result.isEmpty()) {
             log.warn("Could not remove all of {} in WSL ({}): {}", directory, wslDistro, result);
         }

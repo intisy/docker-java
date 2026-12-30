@@ -448,7 +448,7 @@ public class WindowsProcessLifetimeTest {
         assertEquals(1, asRoot.stream().filter(command -> command.contains(end(provider))).count());
         String running = "pgrep -f '^dockerd .*/instances/" + id + "/' >/dev/null";
         assertEquals("wsl -d Ubuntu -u root -e bash -c for n in 1 2 3 4 5; do " + running + " || break; sleep 1; done; " + running
-                + " || rm -rf --one-file-system -- '/home/alice/.docker-java/instances/" + id + "' /tmp/docker-java-" + id + ".log", asRoot.get(1));
+                + " || { umount '/home/alice/.docker-java/instances/" + id + "/data' 2>/dev/null; rm -rf --one-file-system -- '/home/alice/.docker-java/instances/" + id + "' /tmp/docker-java-" + id + ".log; }", asRoot.get(1));
         assertEquals(1, system.commandsContaining("rm -rf").size());
         assertEquals("\n", system.inputOf("read -r"));
     }
