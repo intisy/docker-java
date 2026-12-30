@@ -37,7 +37,7 @@ jobs:
           - { name: 17 bound folder and live-restore, script: case17.ps1 -ending live-restore }
           - { name: 18 bound folder and killed dockerd, script: case17.ps1 -ending killed }
           - { name: 19 start after the daemon died, script: case19.ps1 }
-          - { name: 20 subnet of WSL itself, script: case20.ps1 }
+          - { name: 21 beside a running Docker, script: case21.ps1 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

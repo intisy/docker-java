@@ -41,48 +41,42 @@ END
 $watch = Start-Process wsl -ArgumentList '-d', 'Ubuntu-24.04', '-u', 'root', '-e', 'bash', '/root/second.sh' -PassThru -WindowStyle Hidden
 
 function Windows-Port([int]$port) { $ok = 0; 1..10 | ForEach-Object { try { if ((Invoke-WebRequest "http://localhost:$port/" -TimeoutSec 3 -UseBasicParsing).StatusCode -eq 200) { $ok++ } } catch { } }; "  Windows localhost:${port}: $ok of 10" }
-function Measure-All([string]$when) {
-    Write-Host "===== MEASURED $when, $(Root 'date +%T')"
-    $script:state = @(Root 'bash /root/state.sh'); $state | Set-Content "$work\$($when -replace '\W', '-').txt"
-    Write-Host ($state -join "`n")
-    Write-Host ((Root 'bash /root/probe.sh') -join "`n")
-    Write-Host (Windows-Port 8081); Write-Host (Windows-Port 8083)
+function Assert-Untouched([string]$when) {
+    Write-Host "===== MEASURED $when"
+    $lines = @(Root 'bash /root/probe.sh') + (Windows-Port 8081) + (Windows-Port 8083); Write-Host ($lines -join "`n")
+    Assert "${when}: 11 checks, each 10 of 10" (@($lines | Where-Object { $_ -match ': 10 of 10$' }).Count -eq 11)
+    $script:rules = (RootScript 'iptables -t nat -S; iptables -S; ip -4 -br addr show docker0') -join "`n"
+    if (-not $firstRules) { $script:firstRules = $rules }
+    Assert "${when}: iptables and docker0 are as before" ($rules -eq $firstRules)
+    Assert "${when}: no own dockerd" (-not (Root 'pgrep -a -x dockerd | grep -e --data-root'))
 }
-function Rules-Diff([string]$from, [string]$to) {
-    Write-Host "===== RULES $from -> $to"
-    Compare-Object (Get-Content "$work\$($from -replace '\W', '-').txt") (Get-Content "$work\$($to -replace '\W', '-').txt") | ForEach-Object { Write-Host "  $($_.SideIndicator) $($_.InputObject)" }
-}
-function New-Container([string]$when) {
-    Write-Host "  a new container of the installed Docker, ${when}: $(Root "docker run --rm alpine sh -c 'nc -z -w 3 1.1.1.1 443 && echo reaches the outside || echo no outside; ip route | head -1' 2>&1")"
-}
+Start-Sleep 5
+Assert-Untouched 'before'
+Run-Library no-consent
+Assert-Says 'start failed: .*Set -Ddocker.allow.system.changes=true to'
+Assert-Untouched 'after start without consent'
 
+Root 'mv /usr/bin/apt-get /usr/bin/apt-get.away'
+Assert 'before: socat is missing' (-not (Root 'command -v socat'))
+Run-Library no-socat '-Ddocker.allow.system.changes=true'
+Assert-Says 'start failed: .*socat is missing .*package manager'
+Assert-Untouched 'after start without socat'
+Root 'mv /usr/bin/apt-get.away /usr/bin/apt-get'
+
+$taken = Start-Process wsl -ArgumentList '-d', 'Ubuntu-24.04', '-u', 'root', '-e', 'python3', '-m', 'http.server', '2375', '--bind', '127.0.0.1' -PassThru -WindowStyle Hidden
 Start-Sleep 5
-Measure-All 'before'
-New-Container 'before'
-Start-Library beside "-Dmode=stop-on-go -Dgo=$work\go -Ddocker.auto.setup=false"
+Run-Library port-taken '-Ddocker.allow.system.changes=true'
+Assert-Says 'start failed: .*port 2375 is taken'
+Assert-Untouched 'after start with port 2375 taken in WSL'
+Root 'pkill -f [h]ttp.server'; Start-Sleep 3
+
+Start-Library consent "-Dmode=stop-on-go -Dgo=$work\go -Ddocker.allow.system.changes=true"
 Wait-For 'PROBE ready' 300
-Measure-All 'own daemon runs'
-$port = Own-Port
-Root "docker -H tcp://127.0.0.1:$port run -d --name ours -p 8082:80 nginx:alpine; docker -H tcp://127.0.0.1:$port run -d --name ourtalker alpine sleep 3000"
-Start-Sleep 3
-Measure-All 'own container with a port'
-Write-Host (Windows-Port 8082)
-Write-Host "  ours to the outside: $(Root "docker -H tcp://127.0.0.1:$port exec ourtalker nc -z -w 3 1.1.1.1 443 && echo yes || echo no")"
-New-Container 'while ours runs'
+Assert 'with consent the installed Docker is used' ((Own-Port) -eq '2375')
+Assert-Untouched 'while the library uses it'
 Go 1; Wait-For ''
-Start-Sleep 5
-Measure-All 'after stop'
-New-Container 'after stop'
-Start-Sleep 60
-Measure-All 'a minute after stop'
-Rules-Diff 'before' 'own daemon runs'
-Rules-Diff 'own daemon runs' 'own container with a port'
-Rules-Diff 'before' 'a minute after stop'
-Write-Host '===== every second (changes only)'
-Write-Host ((RootScript @'
-awk '{k=$2" "$3; if (k!=last) {if (NR>1) print "  until " t " " n " times " last; print "  from " $1 " " k; last=k; n=0} n++; t=$1} END {print "  until " t " " n " times " last}' /root/seconds.log
-'@) -join "`n")
-Root 'systemctl restart docker'; Start-Sleep 8
-Root 'docker start web talker webnet talknet'; Start-Sleep 3
-Measure-All 'after the user restarted the service'
+Assert-Untouched 'after stop'
+Write-Host '===== every second'
+$seconds = "$(Root 'grep -c port=ok.outside=ok /root/seconds.log; grep -vc port=ok.outside=ok /root/seconds.log')".Trim(); Write-Host "good and bad seconds: $seconds"
+Assert 'at most one second in all had a failed try' ([int]($seconds -split ' ')[1] -le 1 -and [int]($seconds -split ' ')[0] -gt 60)
 Finish
