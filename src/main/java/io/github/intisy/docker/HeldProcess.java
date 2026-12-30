@@ -19,7 +19,8 @@ import java.util.concurrent.TimeUnit;
 final class HeldProcess {
     private static final Logger log = LoggerFactory.getLogger(HeldProcess.class);
     private static final int KEPT_CHARACTERS = 8192;
-    private static final int SECONDS_TO_END = 15;
+    /** Longer than the 15 seconds that dockerd gives its containers. */
+    private static final int SECONDS_TO_END = 20;
 
     private final Process process;
     private final StringBuilder latestOutput = new StringBuilder();
@@ -60,17 +61,34 @@ final class HeldProcess {
         return process.isAlive();
     }
 
-    void end() {
+    /**
+     * Ends the command after telling it, with a line on its input, that there is nothing left to do.
+     */
+    void dismiss() {
+        try {
+            process.getOutputStream().write('\n');
+        } catch (IOException e) {
+            log.debug("The held process was gone already: {}", e.getMessage());
+        }
+        end();
+    }
+
+    /**
+     * @return whether the command ended by itself
+     */
+    boolean end() {
+        boolean endedItself = false;
         try {
             process.getOutputStream().close();
         } catch (IOException e) {
             log.debug("Input of the held process was closed already: {}", e.getMessage());
         }
         try {
-            process.waitFor(SECONDS_TO_END, TimeUnit.SECONDS);
+            endedItself = process.waitFor(SECONDS_TO_END, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         process.destroy();
+        return endedItself;
     }
 }

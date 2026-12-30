@@ -34,6 +34,25 @@ public class WslOutputTest {
     }
 
     @Test
+    @DisplayName("a real process of the library sees the variable")
+    void systemStarterSetsUtf8() throws Exception {
+        boolean onWindows = System.getProperty("os.name").toLowerCase().contains("win");
+        Process process = onWindows ? ProcessStarter.SYSTEM.start("cmd", "/c", "echo %WSL_UTF8%")
+                : ProcessStarter.SYSTEM.start("sh", "-c", "echo $WSL_UTF8");
+
+        assertEquals("1", new String(IOUtils.readAllBytes(process.getInputStream())).trim());
+    }
+
+    @Test
+    @DisplayName("a notice in the list of distributions is no distribution")
+    void noticeIsNotDistribution() {
+        FakeSystem system = FakeSystem.windowsUserWithUbuntu()
+                .answer("wsl -l -v", 0, "wsl: Unknown key in .wslconfig: 2\n  NAME STATE VERSION\n");
+
+        assertFalse(new TestProvider(system, NOBODY_ANSWERS).selectWsl2());
+    }
+
+    @Test
     @DisplayName("a notice is no proof that socat is installed")
     void noticeIsNotSocat() {
         FakeSystem system = FakeSystem.windowsUserWithUbuntu().answer("command -v socat", 0, NOTICE);
@@ -109,7 +128,8 @@ public class WslOutputTest {
 
         assertFalse(system.commandsContaining("pgrep").isEmpty());
         for (String command : system.commandsContaining("pgrep")) {
-            assertTrue(command.contains("pgrep -x dockerd") || command.contains("pgrep -a -x dockerd"), command);
+            assertTrue(command.contains("pgrep -x dockerd") || command.contains("pgrep -a -x dockerd")
+                    || command.contains("pgrep -f '^dockerd "), command);
         }
     }
 }

@@ -1,5 +1,6 @@
 package io.github.intisy.docker;
 
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -8,7 +9,13 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -45,7 +52,21 @@ public class WindowsProcessLifetimeTest {
                 .answer("sudo -n dockerd --version", 0, "yes")
                 .answer("echo $HOME", 0, "/home/alice")
                 .keepsRunning("sudo -n dockerd -H")
-                .keepsRunning("cat >/dev/null");
+                .keepsRunning("read -r");
+    }
+
+    private static String end(TestProvider provider) {
+        return "pkill -f '^dockerd .*/instances/" + provider.getInstanceId() + "/'";
+    }
+
+    private static TestProvider ownDaemonProvider(FakeSystem system) {
+        TestProvider provider = new TestProvider(system, NOBODY_ANSWERS);
+        provider.ownDaemonAnswers = true;
+        return provider;
+    }
+
+    private static List<String> daemonsOf(FakeSystem system) {
+        return system.runningCommands().stream().filter(command -> command.contains("sudo -n dockerd -H")).collect(Collectors.toList());
     }
 
     private static void assertNothingRuns(FakeSystem system) {
@@ -140,13 +161,13 @@ public class WindowsProcessLifetimeTest {
     void ownDaemonHasGuard() throws Exception {
         FakeSystem system = ownDaemon();
         provider = new TestProvider(system, NOBODY_ANSWERS);
-        provider.portTaken = true;
+        provider.ownDaemonAnswers = true;
 
         provider.start();
 
-        String port = provider.getDockerHost().replaceAll(".*:", "");
-        assertEquals(1, system.runningCommands().stream().filter(command -> command.contains("-u root")
-                && command.contains("cat >/dev/null") && command.contains("pkill -f 'dockerd.*127.0.0.1[:]" + port + "'")).count());
+        String guard = system.runningCommands().stream().filter(command -> command.contains("-u root")).findFirst().get();
+        assertEquals("wsl -d Ubuntu -u root -e bash -c trap : HUP INT TERM; read -r && exit; "
+                + "for n in 1 2 3 4 5 6 7 8 9 10; do " + end(provider) + " && break; sleep 1; done", guard);
         provider.stop();
         assertNothingRuns(system);
     }
@@ -170,7 +191,7 @@ public class WindowsProcessLifetimeTest {
     void exitHookEndsOwnDaemon() throws Exception {
         FakeSystem system = ownDaemon();
         provider = new TestProvider(system, NOBODY_ANSWERS);
-        provider.portTaken = true;
+        provider.ownDaemonAnswers = true;
         provider.start();
         assertEquals(1, provider.exitHooks.size());
 
@@ -185,7 +206,7 @@ public class WindowsProcessLifetimeTest {
     void stopWorksWhenInterrupted(boolean forwarder) throws Exception {
         FakeSystem system = forwarder ? dockerInWsl() : ownDaemon();
         provider = new TestProvider(system, forwarder ? YES : NOBODY_ANSWERS);
-        provider.portTaken = !forwarder;
+        provider.ownDaemonAnswers = !forwarder;
         provider.start();
 
         Thread.currentThread().interrupt();
@@ -194,6 +215,265 @@ public class WindowsProcessLifetimeTest {
         assertTrue(Thread.interrupted());
         assertEquals(Collections.emptyList(), system.commandsCutShort());
         assertNothingRuns(system);
+    }
+
+    @Test
+    @DisplayName("a second program that draws the same port takes another one, and its stop leaves the first daemon alone")
+    void samePortTwice() throws Exception {
+        FakeSystem system = ownDaemon();
+        provider = ownDaemonProvider(system);
+        provider.start();
+        TestProvider second = ownDaemonProvider(system);
+        second.takenPorts.add(2500);
+        second.start();
+
+        assertEquals("tcp://localhost:2500", provider.getDockerHost());
+        assertEquals("tcp://localhost:2501", second.getDockerHost());
+        assertEquals(2, daemonsOf(system).size());
+        second.stop();
+
+        assertEquals(1, daemonsOf(system).size());
+        assertTrue(daemonsOf(system).get(0).contains(provider.getInstanceId()));
+    }
+
+    @Test
+    @DisplayName("a second program that loses the race for a port ends only its own daemon and tries another port")
+    void lostRaceForPort() throws Exception {
+        FakeSystem system = ownDaemon();
+        provider = ownDaemonProvider(system);
+        provider.start();
+        TestProvider second = new TestProvider(system, NOBODY_ANSWERS) {
+            @Override
+            boolean isFreeOnWindows(int port) {
+                return true;
+            }
+        };
+        second.ownDaemonAnswers = true;
+        second.takenPorts.add(2500);
+        second.foreignInfo = "{\"DockerRootDir\":\"/home/alice/.docker-java/instances/" + provider.getInstanceId() + "/data\"}";
+
+        second.start();
+
+        assertEquals("tcp://localhost:2501", second.getDockerHost());
+        assertEquals(2, daemonsOf(system).size());
+        assertTrue(daemonsOf(system).get(0).contains(provider.getInstanceId()));
+        second.stop();
+        assertEquals(1, daemonsOf(system).size());
+    }
+
+    @Test
+    @DisplayName("a daemon that ends because the port is in use is started again on another port")
+    void portInUseInLog() throws Exception {
+        FakeSystem system = FakeSystem.windowsUserWithUbuntu()
+                .answer("sudo -n dockerd --version", 0, "yes")
+                .answer("echo $HOME", 0, "/home/alice")
+                .answer("cat /tmp/docker-java", 0, "listen tcp 127.0.0.1:2500: bind: address already in use")
+                .keepsRunning("dockerd -H tcp://127.0.0.1:2501 ");
+        provider = new TestProvider(system, NOBODY_ANSWERS) {
+            @Override
+            String readInfo(int port) {
+                return port == 2501 ? super.readInfo(port) : "";
+            }
+        };
+        provider.ownDaemonAnswers = true;
+
+        provider.start();
+
+        assertEquals("tcp://localhost:2501", provider.getDockerHost());
+    }
+
+    @Test
+    @DisplayName("a port that something in WSL listens on is not taken")
+    void portTakenInWsl() throws Exception {
+        FakeSystem system = ownDaemon().answer("ss -tlnH", 0, "LISTEN 0 4096 127.0.0.1:2500 0.0.0.0:*\nLISTEN 0 1 *:2501 *:*");
+        provider = ownDaemonProvider(system);
+
+        provider.start();
+
+        assertEquals("tcp://localhost:2502", provider.getDockerHost());
+    }
+
+    @Test
+    @DisplayName("the last port is followed by the first, and 2375 is left to the forwarder")
+    void portsWrapAround() throws Exception {
+        FakeSystem system = ownDaemon();
+        provider = ownDaemonProvider(system);
+        provider.preferredPort = 3374;
+        provider.takenPorts.add(3374);
+
+        provider.start();
+
+        assertEquals("tcp://localhost:2376", provider.getDockerHost());
+    }
+
+    @Test
+    @DisplayName("a second start of a running provider does nothing, so that stop still ends everything")
+    void secondStartDoesNothing() throws Exception {
+        for (boolean forwarder : new boolean[]{true, false}) {
+            FakeSystem system = forwarder ? dockerInWsl() : ownDaemon();
+            provider = new TestProvider(system, forwarder ? YES : NOBODY_ANSWERS);
+            provider.ownDaemonAnswers = true;
+            provider.start();
+            String host = provider.getDockerHost();
+            List<String> running = system.runningCommands();
+            int guards = system.commandsContaining("sleep 1; done").size();
+
+            provider.start();
+
+            assertEquals(guards, system.commandsContaining("sleep 1; done").size());
+            assertEquals(running, system.runningCommands());
+            assertEquals(host, provider.getDockerHost());
+            assertEquals(1, provider.exitHooks.size());
+            provider.stop();
+            assertNothingRuns(system);
+        }
+    }
+
+    @Test
+    @DisplayName("a daemon that died is cleaned up and started again")
+    void startAfterDeath() throws Exception {
+        FakeSystem system = ownDaemon();
+        provider = ownDaemonProvider(system);
+        provider.start();
+        system.start("wsl", "-c", "pkill -f '^dockerd '");
+        assertEquals(0, daemonsOf(system).size());
+
+        provider.start();
+
+        assertEquals(1, daemonsOf(system).size());
+        assertEquals(2, system.runningCommands().size());
+        assertEquals(1, provider.exitHooks.size());
+    }
+
+    @Test
+    @DisplayName("stop ends its own forwarder and no other")
+    void stopEndsOwnForwarderOnly() throws Exception {
+        FakeSystem system = dockerInWsl();
+        provider = new TestProvider(system, YES);
+        provider.start();
+        int before = system.commandsContaining("pkill").size();
+
+        provider.stop();
+
+        assertNothingRuns(system);
+        assertEquals(before, system.commandsContaining("pkill").size());
+    }
+
+    @Test
+    @DisplayName("two providers of one program share the forwarder until the last one stops")
+    void forwarderIsShared() throws Exception {
+        FakeSystem system = dockerInWsl();
+        provider = new TestProvider(system, YES);
+        provider.start();
+        TestProvider second = new TestProvider(system, YES);
+        second.start();
+
+        second.stop();
+        second.stop();
+        assertEquals(1, system.runningCommands().size());
+
+        provider.stop();
+        assertNothingRuns(system);
+    }
+
+    @Test
+    @DisplayName("a port of Windows is free when nothing listens on it")
+    void freePort() throws Exception {
+        WindowsDockerProvider real = new WindowsDockerProvider(ownDaemon(), NOBODY_ANSWERS);
+        int port;
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            port = socket.getLocalPort();
+            assertFalse(real.isFreeOnWindows(port));
+            assertEquals(port, socket.getLocalPort());
+        }
+        assertTrue(real.isFreeOnWindows(port));
+        assertEquals("", real.readInfo(port));
+    }
+
+    @Test
+    @DisplayName("the daemon on a port is asked who it is")
+    void infoOfDaemon() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/info", exchange -> {
+            byte[] answer = "{\"DockerRootDir\":\"/a\"}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, answer.length);
+            exchange.getResponseBody().write(answer);
+            exchange.close();
+        });
+        server.start();
+        try {
+            assertEquals("{\"DockerRootDir\":\"/a\"}", new WindowsDockerProvider(ownDaemon(), NOBODY_ANSWERS).readInfo(server.getAddress().getPort()));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("a daemon that ignores the signal loses its connection into WSL")
+    void daemonIgnoresSignal() throws Exception {
+        FakeSystem system = ownDaemon().daemonsIgnoreSignals();
+        provider = ownDaemonProvider(system);
+        provider.start();
+
+        provider.stop();
+
+        assertNothingRuns(system);
+    }
+
+    @Test
+    @DisplayName("after a restart the client is a new one, since the port can be another")
+    void restartGivesNewClient() throws Exception {
+        provider = ownDaemonProvider(ownDaemon());
+        provider.start();
+        DockerClient before = provider.getClient();
+        provider.stop();
+        provider.start();
+
+        assertNotSame(before, provider.getClient());
+    }
+
+    @Test
+    @DisplayName("stop signals the daemon once, dismisses the guard and removes exactly the folder of the instance as root")
+    void stopRemovesInstanceFolder() throws Exception {
+        FakeSystem system = ownDaemon();
+        provider = ownDaemonProvider(system);
+        provider.start();
+        int before = system.rootCommands().size();
+        String id = provider.getInstanceId();
+
+        provider.stop();
+
+        List<String> asRoot = system.rootCommands().subList(before, system.rootCommands().size());
+        assertEquals(2, asRoot.size());
+        assertEquals(1, asRoot.stream().filter(command -> command.contains(end(provider))).count());
+        String running = "pgrep -f '^dockerd .*/instances/" + id + "/' >/dev/null";
+        assertEquals("wsl -d Ubuntu -u root -e bash -c for n in 1 2 3 4 5; do " + running + " || break; sleep 1; done; " + running
+                + " || rm -rf --one-file-system -- '/home/alice/.docker-java/instances/" + id + "' /tmp/docker-java-" + id + ".log", asRoot.get(1));
+        assertEquals(1, system.commandsContaining("rm -rf").size());
+        assertEquals("\n", system.inputOf("read -r"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"home/alice", "/home/../etc", ""})
+    @DisplayName("a folder that is not below an absolute home is not removed as root")
+    void strangeHomeIsNotRemoved(String home) throws Exception {
+        FakeSystem system = ownDaemon().answer("echo $HOME", 0, home).answer("whoami", 0, "../alice");
+        provider = ownDaemonProvider(system);
+        provider.start();
+
+        provider.stop();
+
+        assertEquals(Collections.emptyList(), system.commandsContaining("rm -rf"));
+    }
+
+    @Test
+    @DisplayName("without the right to start dockerd no folder is made")
+    void refusedStartLeavesNoFolder() {
+        FakeSystem system = FakeSystem.windowsUserWithUbuntu();
+
+        assertThrows(RuntimeException.class, () -> new TestProvider(system, NOBODY_ANSWERS).start());
+
+        assertEquals(Collections.emptyList(), system.commandsContaining("mkdir"));
     }
 
     @Test

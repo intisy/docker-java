@@ -1,12 +1,18 @@
 package io.github.intisy.docker;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /** Answers for the network and the exit of the program, and skips the waiting. */
 class TestProvider extends WindowsDockerProvider {
     boolean portTaken;
     boolean daemonAnswers = true;
+    boolean ownDaemonAnswers;
+    String foreignInfo = "";
+    int preferredPort = 2500;
+    final Set<Integer> takenPorts = new HashSet<>();
     int interruptedPause;
     final List<String> triedHosts = new ArrayList<>();
     final List<Thread> exitHooks = new ArrayList<>();
@@ -27,6 +33,24 @@ class TestProvider extends WindowsDockerProvider {
     boolean isPortOpen(String host, int port) {
         triedHosts.add(host);
         return portTaken;
+    }
+
+    @Override
+    int preferredPort() {
+        return preferredPort;
+    }
+
+    @Override
+    boolean isFreeOnWindows(int port) {
+        return !takenPorts.contains(port);
+    }
+
+    @Override
+    String readInfo(int port) {
+        if (takenPorts.contains(port)) {
+            return foreignInfo;
+        }
+        return ownDaemonAnswers ? "{\"DockerRootDir\":\"/home/alice/.docker-java/instances/" + getInstanceId() + "/data\"}" : "";
     }
 
     @Override

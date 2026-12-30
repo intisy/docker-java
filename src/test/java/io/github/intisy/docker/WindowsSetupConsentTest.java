@@ -133,7 +133,7 @@ public class WindowsSetupConsentTest {
         provider.stop();
         attached = null;
 
-        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER, END_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
     }
 
     @Test
@@ -172,7 +172,9 @@ public class WindowsSetupConsentTest {
     }
 
     private static void assertSystemUntouchedButForDaemon(FakeSystem system) {
-        assertEquals(system.commandsContaining("pkill -f 'dockerd"), system.rootCommands());
+        for (String command : system.rootCommands()) {
+            assertTrue(command.contains(" -f '^dockerd "), command);
+        }
         assertEquals(1, system.commandsContaining("sudo -n dockerd -H").size());
     }
 
@@ -260,7 +262,7 @@ public class WindowsSetupConsentTest {
 
         assertThrows(RuntimeException.class, provider::start);
 
-        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER, END_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
     }
 
     @Test
@@ -387,7 +389,7 @@ public class WindowsSetupConsentTest {
     void ownDaemonListensOnLoopback() throws Exception {
         FakeSystem system = ownDaemonStarts();
         TestProvider provider = new TestProvider(system, NOBODY_ANSWERS);
-        provider.portTaken = true;
+        provider.ownDaemonAnswers = true;
 
         provider.start();
 
@@ -411,8 +413,9 @@ public class WindowsSetupConsentTest {
         assertTrue(failure.getMessage().contains("wsl --shutdown"), failure.getMessage());
         assertEquals(Collections.singleton("localhost"), new java.util.HashSet<>(provider.triedHosts));
         assertEquals(1, system.commandsContaining("sudo -n dockerd -H").size());
-        assertEquals(2, system.rootCommands().size());
-        assertTrue(system.rootCommands().get(1).contains("-c pkill -f 'dockerd"), system.rootCommands().get(1));
+        assertEquals(3, system.rootCommands().size());
+        assertTrue(system.rootCommands().get(1).contains("pkill -f '^dockerd "), system.rootCommands().get(1));
+        assertTrue(system.rootCommands().get(2).contains("rm -rf "), system.rootCommands().get(2));
     }
 
     @Test
@@ -427,15 +430,17 @@ public class WindowsSetupConsentTest {
 
     @Test
     @DisplayName("stop removes the instance directory by its quoted name")
-    void stopQuotesTheDirectory() {
+    void stopQuotesTheDirectory() throws Exception {
         DockerProvider.setWslBaseDirectory("a b; c");
-        FakeSystem system = FakeSystem.windowsUserWithUbuntu();
-        WindowsDockerProvider provider = inWsl(system, NOBODY_ANSWERS);
+        FakeSystem system = ownDaemonStarts();
+        TestProvider provider = new TestProvider(system, NOBODY_ANSWERS);
+        provider.ownDaemonAnswers = true;
+        provider.start();
 
-        provider.stopWslDaemon();
+        provider.stop();
 
-        assertEquals(Collections.singletonList("wsl -d Ubuntu -e bash -c rm -rf ~/'a b; c/instances/" + provider.getInstanceId() + "'"),
-                system.commandsContaining("rm -rf"));
+        assertEquals(1, system.commandsContaining("rm -rf --one-file-system -- '/home/alice/a b; c/instances/"
+                + provider.getInstanceId() + "' /tmp/").size());
     }
 
     @Test
@@ -523,14 +528,16 @@ public class WindowsSetupConsentTest {
 
     @Test
     @DisplayName("the daemon can be stopped by a user whose only sudo rule is the one for dockerd")
-    void stoppingNeedsNoSudoRule() {
-        FakeSystem system = FakeSystem.windowsUserWithUbuntu();
+    void stoppingNeedsNoSudoRule() throws Exception {
+        FakeSystem system = ownDaemonStarts();
+        TestProvider provider = new TestProvider(system, NOBODY_ANSWERS);
+        provider.ownDaemonAnswers = true;
+        provider.start();
+        int before = system.commandsContaining("sudo ").size();
 
-        inWsl(system, NOBODY_ANSWERS).stopWslDaemon();
+        provider.stop();
 
-        assertEquals(1, system.rootCommands().size());
-        assertTrue(system.rootCommands().get(0).contains("pkill -f 'dockerd"));
-        assertEquals(Collections.emptyList(), system.commandsContaining("sudo"));
+        assertEquals(before, system.commandsContaining("sudo ").size());
     }
 
     @Test

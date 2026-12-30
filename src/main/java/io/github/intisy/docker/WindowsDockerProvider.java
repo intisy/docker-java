@@ -5,7 +5,10 @@ import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -13,6 +16,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
@@ -38,7 +44,8 @@ import static io.github.intisy.docker.IOUtils.readAllBytes;
  * </ul>
  * Two things run as root in WSL without a question, whatever is set: {@link #start()} runs dockerd through
  * a sudo rule that already allows it without a password, and {@link #stop()} ends the dockerd this
- * provider started with {@code pkill} as root, as does a guard when the program ends without it.
+ * provider started and removes its directory, as root, as does a guard that ends dockerd when the program
+ * is gone without it.
  *
  * @author Finn Birich
  */
@@ -55,6 +62,9 @@ public class WindowsDockerProvider extends DockerProvider {
             "echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee " + MANUAL_SUDO_RULE_FILE
             + " && sudo chmod 440 " + MANUAL_SUDO_RULE_FILE;
     private static final int FORWARDED_PORT = 2375;
+    private static final int FIRST_OWN_PORT = FORWARDED_PORT + 1;
+    private static final int OWN_PORTS = 999;
+    private static final int PORT_ATTEMPTS = 5;
     /**
      * Runs socat until socat or the standard input ends, then kills it and the children that serve its
      * connections, which is why it gets a process group of its own. A command in the background reads
@@ -80,9 +90,10 @@ public class WindowsDockerProvider extends DockerProvider {
     private HeldProcess wslDaemon;
     /** Ends the daemon as root when this program is gone, which the user that started it may not do. */
     private HeldProcess wslDaemonGuard;
+    private String wslInstanceDirectory;
     private Thread exitHook;
+    private final Object startLock = new Object();
     private boolean usingWsl2 = false;
-    private String wslSocketPath;
     private final ProcessStarter processes;
     private final SetupConsent consent;
 
@@ -426,6 +437,23 @@ public class WindowsDockerProvider extends DockerProvider {
 
     @Override
     public void start() throws IOException, InterruptedException {
+        synchronized (startLock) {
+            if (isRunning()) {
+                log.info("Docker runs already (instance: {})", instanceId);
+                return;
+            }
+            stopOwnWslDaemon();
+            startStopped();
+        }
+    }
+
+    private boolean isRunning() {
+        return usingExistingDaemon && forwarder != null && forwarder.isAlive()
+                || wslDaemon != null && wslDaemon.isAlive()
+                || dockerProcess != null && dockerProcess.isAlive();
+    }
+
+    private void startStopped() throws IOException, InterruptedException {
         log.info("Starting Docker (instance: {})...", instanceId);
         
         boolean isAdmin = WindowsElevation.isAdministrator(processes);
@@ -502,6 +530,38 @@ public class WindowsDockerProvider extends DockerProvider {
         return TimeUnit.SECONDS.toMillis(60);
     }
 
+    int preferredPort() {
+        return FIRST_OWN_PORT + Math.floorMod(instanceId.hashCode(), OWN_PORTS);
+    }
+
+    boolean isFreeOnWindows(int port) {
+        try (ServerSocket socket = new ServerSocket()) {
+            socket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), port));
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * @return what the Docker on this port says about itself, empty when no Docker answers
+     */
+    String readInfo(int port) {
+        try {
+            HttpURLConnection connection = (HttpURLConnection) new URL("http://localhost:" + port + "/info").openConnection(Proxy.NO_PROXY);
+            connection.setConnectTimeout(3000);
+            connection.setReadTimeout(10000);
+            try (InputStream info = connection.getInputStream()) {
+                return new String(readAllBytes(info), StandardCharsets.UTF_8);
+            } finally {
+                connection.disconnect();
+            }
+        } catch (IOException e) {
+            log.debug("No Docker answers on port {}: {}", port, e.getMessage());
+            return "";
+        }
+    }
+
     boolean isPortOpen(String host, int port) {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(host, port), 1000);
@@ -534,7 +594,16 @@ public class WindowsDockerProvider extends DockerProvider {
         pb.redirectOutput(ProcessBuilder.Redirect.INHERIT);
         dockerProcess = pb.start();
 
-        if (!waitForPipe()) {
+        boolean started = false;
+        try {
+            started = waitForPipe();
+        } finally {
+            if (!started) {
+                dockerProcess.destroy();
+                dockerProcess = null;
+            }
+        }
+        if (!started) {
             throw new RuntimeException("Docker daemon failed to create named pipe in time.");
         }
         
@@ -545,6 +614,7 @@ public class WindowsDockerProvider extends DockerProvider {
     private boolean usingExistingDaemon = false;
     private static final Object EXISTING_DAEMON_LOCK = new Object();
     private static HeldProcess forwarder;
+    private static final Set<WindowsDockerProvider> FORWARDER_USERS = new HashSet<>();
     
     private void startWsl2Docker() throws IOException, InterruptedException {
         ensureInstalled();
@@ -566,10 +636,6 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     private void startOwnWslDaemon() throws IOException, InterruptedException {
-        dockerPort = 2375 + Math.abs(instanceId.hashCode() % 1000);
-        wslSocketPath = "tcp://127.0.0.1:" + dockerPort;
-        String wslLogFile = "/tmp/docker-java-" + instanceId + ".log";
-        
         String wslHome = runWslCommand("echo $HOME", 5);
         if (wslHome.isEmpty()) {
             wslHome = "/home/" + runWslCommand("whoami", 5);
@@ -577,23 +643,12 @@ public class WindowsDockerProvider extends DockerProvider {
         log.debug("WSL home directory: {}", wslHome);
         
         String wslBase = getWslBaseDirectory();
-        String wslBaseDir = wslHome + "/" + wslBase + "/instances/" + instanceId;
-        String wslDataDir = wslBaseDir + "/data";
-        String wslExecDir = wslBaseDir + "/exec";
-        String wslPidFile = wslBaseDir + "/docker.pid";
-        
-        log.debug("Creating directories in WSL2 (distro: {})...", wslDistro);
-        String mkdirResult = runWslCommand("mkdir -p " + quoteForBash(wslDataDir) + " " + quoteForBash(wslExecDir) + " && echo ok", 10);
-        log.debug("mkdir result: {}", mkdirResult);
-        
-        runWslCommand("rm -f " + wslSocketPath, 5);
-        
+        wslInstanceDirectory = null;
+        String directory = wslHome + "/" + wslBase + "/instances/" + instanceId;
         String existingDocker = runWslCommand("pgrep -x dockerd", 5);
         if (!existingDocker.isEmpty()) {
             log.warn("Another dockerd process may be running (PIDs: {}). This might cause conflicts.", existingDocker.replace("\n", ", "));
         }
-        
-        log.info("Starting Docker daemon in WSL2 (instance: {}, distro: {})...", instanceId, wslDistro);
         
         if (!checkPasswordlessSudo()) {
             if (!consent.isGiven("Starting a Docker daemon in WSL (" + wslDistro + ") needs a sudo rule.\n" +
@@ -617,69 +672,99 @@ public class WindowsDockerProvider extends DockerProvider {
             isolationFlags = " --bip=172." + subnetId + ".0.1/16";
         }
         
-        log.debug("Starting dockerd directly...");
+        String mkdirResult = runWslCommand("mkdir -p " + quoteForBash(directory + "/data") + " " + quoteForBash(directory + "/exec") + " && echo ok", 10);
+        log.debug("mkdir result: {}", mkdirResult);
+        wslInstanceDirectory = directory;
         
-        String dockerdCmd = String.format(
-                "sudo -n dockerd -H %s --data-root %s --exec-root %s --pidfile %s%s",
-                wslSocketPath, quoteForBash(wslDataDir), quoteForBash(wslExecDir), quoteForBash(wslPidFile), isolationFlags);
-        
-        log.debug("Docker command: {}", dockerdCmd);
-        
-        String versionCheck = runWslCommand("sudo -n dockerd --version 2>&1", 10);
-        log.debug("dockerd version check: {}", versionCheck);
-        
-        runWslCommand("rm -f " + wslLogFile, 5);
-        
-        log.debug("Executing dockerd command...");
-        wslDaemonGuard = HeldProcess.start(processes, "wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c",
-                "trap : HUP INT TERM; cat >/dev/null; " + endDaemonCommand());
-        wslDaemon = HeldProcess.start(processes, "wsl", "-d", wslDistro, "--", "bash", "-c",
-                "echo 'Starting dockerd...' >> " + wslLogFile + " && " +
-                dockerdCmd + " >> " + wslLogFile + " 2>&1");
-        
-        pause(8000);
-        
-        if (!wslDaemon.isAlive()) {
-            String output = wslDaemon.latestOutput();
-            log.error("WSL process died. Output: {}", output.isEmpty() ? "(empty)" : output);
-            
-            String logContent = runWslCommand("cat " + wslLogFile + " 2>/dev/null || echo '(no log)'", 5);
-            log.error("Log file contents:\n{}", logContent);
-            
-            throw new RuntimeException("dockerd failed to start. Check logs above.");
+        Set<Integer> lostPorts = new HashSet<>();
+        for (int attempt = 0; attempt < PORT_ATTEMPTS; attempt++) {
+            dockerPort = chooseFreePort(lostPorts);
+            log.info("Starting Docker daemon in WSL2 (instance: {}, distro: {}, port: {})...", instanceId, wslDistro, dockerPort);
+            launchOwnWslDaemon(isolationFlags);
+            if (isOwnDaemonAnswering()) {
+                log.info("Docker daemon started in WSL2 (instance: {}, port: {})", instanceId, dockerPort);
+                return;
+            }
+            log.info("Another program took port {} first, trying the next free one", dockerPort);
+            lostPorts.add(dockerPort);
+            endOwnWslDaemon();
         }
-        
-        String earlyLog = runWslCommand("cat " + wslLogFile + " 2>/dev/null | head -20", 5);
-        if (!earlyLog.isEmpty()) {
-            log.debug("Early log output:\n{}", earlyLog);
-        }
-        
-        log.debug("WSL process is alive, waiting for port {}...", dockerPort);
+        throw new RuntimeException("Docker daemon in WSL2 failed to start: other programs took its port " + PORT_ATTEMPTS + " times.");
+    }
 
-        if (!waitForWslSocket()) {
-            String portCheck = runWslCommand("ss -tlnp 2>/dev/null | grep " + dockerPort + " || echo 'port not found'", 5);
-            log.error("Port {} status after wait: {}", dockerPort, portCheck.trim());
-            String logContent = runWslCommand("cat " + wslLogFile + " 2>/dev/null", 5);
-            if (!logContent.isEmpty()) {
-                log.error("Docker daemon log:\n{}", logContent);
-            } else {
-                log.error("Docker daemon log is empty.");
+    /**
+     * Another program can still take the port before the daemon does, which {@link #isOwnDaemonAnswering()} notices.
+     */
+    private int chooseFreePort(Set<Integer> lostPorts) {
+        String listeners = runWslCommand("ss -tlnH 2>/dev/null", 5) + "\n";
+        int first = preferredPort() - FIRST_OWN_PORT;
+        for (int offset = 0; offset < OWN_PORTS; offset++) {
+            int port = FIRST_OWN_PORT + (first + offset) % OWN_PORTS;
+            if (!lostPorts.contains(port) && !listeners.contains(":" + port + " ") && isFreeOnWindows(port)) {
+                return port;
             }
-            
-            String dockerds = runWslCommand("pgrep -a -x dockerd || echo '(none)'", 5);
-            log.error("dockerd processes in WSL:\n{}", dockerds);
-            if (dockerds.contains("-H fd://")) {
-                log.error("The Docker service of WSL ({}) runs next to it. If the two disturb each other, stop the service:", wslDistro);
-                log.error("  wsl -d {} -u root -- systemctl stop docker.service docker.socket", wslDistro);
+        }
+        throw new RuntimeException("Docker daemon in WSL2 failed to start: no port from " + FIRST_OWN_PORT + " to "
+                + (FIRST_OWN_PORT + OWN_PORTS - 1) + " is free.");
+    }
+
+    private String wslLogFile() {
+        return "/tmp/docker-java-" + instanceId + ".log";
+    }
+
+    private void launchOwnWslDaemon(String isolationFlags) throws IOException {
+        String dockerdCommand = String.format("sudo -n dockerd -H tcp://127.0.0.1:%d --data-root %s --exec-root %s --pidfile %s%s",
+                dockerPort, quoteForBash(wslInstanceDirectory + "/data"), quoteForBash(wslInstanceDirectory + "/exec"),
+                quoteForBash(wslInstanceDirectory + "/docker.pid"), isolationFlags);
+        log.debug("Docker command: {}", dockerdCommand);
+        
+        runWslCommand("rm -f " + wslLogFile(), 5);
+        wslDaemonGuard = HeldProcess.start(processes, "wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c",
+                "trap : HUP INT TERM; read -r && exit; " + endDaemonOnceItRuns());
+        wslDaemon = HeldProcess.start(processes, "wsl", "-d", wslDistro, "--", "bash", "-c",
+                "echo 'Starting dockerd...' >> " + wslLogFile() + " && " + dockerdCommand + " >> " + wslLogFile() + " 2>&1");
+    }
+
+    /**
+     * @return false when another program has the port
+     */
+    private boolean isOwnDaemonAnswering() throws InterruptedException {
+        long deadline = System.currentTimeMillis() + daemonTimeoutMillis();
+        while (System.currentTimeMillis() < deadline) {
+            pause(500);
+            String info = readInfo(dockerPort);
+            if (info.contains("/instances/" + instanceId + "/data")) {
+                return true;
             }
-            
-            if (portCheck.contains("LISTEN")) {
-                throw new RuntimeException(unreachableFromWindows());
+            if (!info.isEmpty()) {
+                return false;
             }
-            throw new RuntimeException("Docker daemon in WSL2 failed to start. See logs above for details.");
+            if (!wslDaemon.isAlive()) {
+                String daemonLog = runWslCommand("cat " + wslLogFile() + " 2>/dev/null", 5);
+                if (daemonLog.contains("address already in use")) {
+                    return false;
+                }
+                log.error("dockerd ended. Output: {}\nLog:\n{}", wslDaemon.latestOutput(), daemonLog);
+                throw new RuntimeException("dockerd failed to start. Check logs above.");
+            }
+        }
+        throw new RuntimeException(explainSilentDaemon());
+    }
+
+    private String explainSilentDaemon() {
+        String portCheck = runWslCommand("ss -tlnp 2>/dev/null | grep ':" + dockerPort + " ' || echo 'port not found'", 5);
+        log.error("Docker daemon does not answer. Port {} in WSL: {}", dockerPort, portCheck);
+        log.error("Docker daemon log:\n{}", runWslCommand("cat " + wslLogFile() + " 2>/dev/null", 5));
+        
+        String dockerds = runWslCommand("pgrep -a -x dockerd || echo '(none)'", 5);
+        log.error("dockerd processes in WSL:\n{}", dockerds);
+        if (dockerds.contains("-H fd://")) {
+            log.error("The Docker service of WSL ({}) runs next to it. If the two disturb each other, stop the service:", wslDistro);
+            log.error("  wsl -d {} -u root -- systemctl stop docker.service docker.socket", wslDistro);
         }
         
-        log.info("Docker daemon started in WSL2 (instance: {}, port: {})", instanceId, dockerPort);
+        return portCheck.contains("LISTEN") && !isPortOpen("localhost", dockerPort) ? unreachableFromWindows()
+                : "Docker daemon in WSL2 failed to start. See logs above for details.";
     }
 
     private String unreachableFromWindows() {
@@ -765,6 +850,7 @@ public class WindowsDockerProvider extends DockerProvider {
 
     private void useForwarder() {
         dockerPort = FORWARDED_PORT;
+        FORWARDER_USERS.add(this);
     }
 
     private void startDockerService() {
@@ -790,7 +876,7 @@ public class WindowsDockerProvider extends DockerProvider {
      * neither this nor the library's own daemon is reachable, and the error of the latter says so.
      */
     private boolean openForwarder() throws InterruptedException {
-        closeForwarder();
+        endForwardersOnPort();
         pause(1000);
         if (isPortOpen("localhost", FORWARDED_PORT)) {
             log.info("Another program listens on port {}, will use isolated daemon", FORWARDED_PORT);
@@ -824,15 +910,20 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     /**
+     * Ends also the forwarder of another program, or one that an earlier version left, which the question says.
+     *
      * @implNote The brackets keep the pattern from matching the command line that carries it.
      */
+    private void endForwardersOnPort() {
+        runWslCommandAsRoot("pkill -9 -f 'socat.*[:]" + FORWARDED_PORT + "'", 10);
+    }
+
     private void closeForwarder() {
         evenIfInterrupted(() -> {
             if (forwarder != null) {
                 forwarder.end();
                 forwarder = null;
             }
-            runWslCommandAsRoot("pkill -9 -f 'socat.*[:]" + FORWARDED_PORT + "'", 10);
         });
     }
     
@@ -998,12 +1089,16 @@ public class WindowsDockerProvider extends DockerProvider {
         log.info("Stopping Docker daemon (instance: {})...", instanceId);
         
         forgetExitHook();
+        dockerClient = null;
         if (usingExistingDaemon) {
             synchronized (EXISTING_DAEMON_LOCK) {
-                closeForwarder();
+                FORWARDER_USERS.remove(this);
+                if (FORWARDER_USERS.isEmpty()) {
+                    closeForwarder();
+                    log.info("Stopped socat TCP forwarder");
+                }
             }
             usingExistingDaemon = false;
-            log.info("Stopped socat TCP forwarder");
             return;
         }
         
@@ -1021,31 +1116,70 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     private void stopOwnWslDaemon() {
+        endOwnWslDaemon();
+        evenIfInterrupted(this::removeWslInstanceDirectory);
+    }
+
+    private void endOwnWslDaemon() {
         evenIfInterrupted(() -> {
+            boolean ended = false;
             if (wslDaemon != null) {
-                stopWslDaemon();
+                runWslCommandAsRoot(wslDaemon.isAlive() ? endDaemonOnceItRuns() : endDaemon(), 15);
+                ended = wslDaemon.end();
                 wslDaemon = null;
             }
             if (wslDaemonGuard != null) {
-                wslDaemonGuard.end();
+                if (ended) {
+                    wslDaemonGuard.dismiss();
+                } else {
+                    wslDaemonGuard.end();
+                }
                 wslDaemonGuard = null;
             }
         });
     }
 
     /**
-     * @implNote The brackets keep the pattern from matching the command line that carries it.
+     * Matches the dockerd of this instance and nothing else: not the one of another program on the same
+     * port, and neither the shell nor the sudo that carry its command line. A sudo that is signalled too
+     * passes the signal on, and dockerd leaves its containers running at the third one.
      */
-    private String endDaemonCommand() {
-        return "pkill -f 'dockerd.*127.0.0.1[:]" + dockerPort + "'";
+    private String daemonPattern() {
+        return "'^dockerd .*/instances/" + instanceId + "/'";
     }
 
-    void stopWslDaemon() {
-        runWslCommandAsRoot(endDaemonCommand(), 5);
-        if (wslDaemon != null) {
-            wslDaemon.end();
+    private String endDaemon() {
+        return "pkill -f " + daemonPattern();
+    }
+
+    /**
+     * Waits for a dockerd that is just being started, and signals it once.
+     */
+    private String endDaemonOnceItRuns() {
+        return "for n in 1 2 3 4 5 6 7 8 9 10; do " + endDaemon() + " && break; sleep 1; done";
+    }
+
+    /**
+     * Needs root, since dockerd made most of what is in there. Leaves everything when the daemon still
+     * runs, and what is mounted below the directory in any case.
+     */
+    private void removeWslInstanceDirectory() {
+        String directory = wslInstanceDirectory;
+        wslInstanceDirectory = null;
+        if (directory == null) {
+            return;
         }
-        runWslCommand("rm -rf ~/" + quoteForBash(getWslBaseDirectory() + "/instances/" + instanceId), 5);
+        if (!directory.startsWith("/") || !directory.endsWith("/instances/" + instanceId)
+                || Arrays.asList(directory.split("/")).contains("..")) {
+            log.warn("Not removing the unexpected directory {} in WSL ({})", directory, wslDistro);
+            return;
+        }
+        String isRunning = "pgrep -f " + daemonPattern() + " >/dev/null";
+        String result = runWslCommandAsRoot("for n in 1 2 3 4 5; do " + isRunning + " || break; sleep 1; done; "
+                + isRunning + " || rm -rf --one-file-system -- " + quoteForBash(directory) + " " + wslLogFile(), 120);
+        if (!result.isEmpty()) {
+            log.warn("Could not remove all of {} in WSL ({}): {}", directory, wslDistro, result);
+        }
     }
 
     private void stopWithTheProgram() {
@@ -1101,19 +1235,6 @@ public class WindowsDockerProvider extends DockerProvider {
             Thread.sleep(500);
         }
         log.error("Timed out waiting for Docker pipe");
-        return false;
-    }
-
-    private boolean waitForWslSocket() throws InterruptedException {
-        log.debug("Waiting for Docker daemon on localhost:{}...", dockerPort);
-        long deadline = System.currentTimeMillis() + daemonTimeoutMillis();
-        while (System.currentTimeMillis() < deadline) {
-            if (isPortOpen("localhost", dockerPort)) {
-                return true;
-            }
-            pause(500);
-        }
-        log.error("Timed out waiting for Docker daemon on port {}", dockerPort);
         return false;
     }
 }
