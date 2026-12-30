@@ -54,6 +54,7 @@ function Compare-Snapshots([string]$before, [string]$after) {
 function Start-Library([string]$name, [string]$settings = '') {
     Write-Host "===== $name [$settings]"
     $script:log = "$work\$name.log"
+    Remove-Item $log, "$log.done" -ErrorAction SilentlyContinue
     @"
 "$java" $settings -cp "$jar;$work\classes" RealWsl < NUL > "$log" 2>&1
 echo exit %errorlevel% > "$log.done"
