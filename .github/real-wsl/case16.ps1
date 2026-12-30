@@ -24,5 +24,8 @@ foreach ($after in 0, 200, 600, 1500) {
     Start-Library "early-$after" "-Dmode=halt -DhaltAfter=$after -Ddocker.auto.setup=false"; Wait-For ''
     Assert-Says 'PROBE halts'
     Assert-NothingLeft
+    Start-Sleep 15
+    Write-Host 'the daemon came this far:'; Write-Host ((RootScript "tail -n 3 `$(ls -t /tmp/docker-java-*.log | head -n 1) | cut -c1-160") -join "`n")
+    Assert-NothingLeft
 }
 Finish

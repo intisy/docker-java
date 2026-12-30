@@ -92,13 +92,14 @@ function Assert-Loopback([string]$text, [string]$port) {
 }
 
 # $kind: 'installed' is the Docker of the distribution on port 2375, 'own' the daemon of the library
-function Assert-Works([string]$kind) {
+# $others: a dockerd that ran before and has to stay
+function Assert-Works([string]$kind, [string]$others = 'none') {
     $port = [regex]::Match($out, 'PROBE host tcp://localhost:(\d+)').Groups[1].Value
     Assert "uses the $kind Docker (port $port)" ($port -and (($port -eq '2375') -eq ($kind -eq 'installed')))
     Assert-Says 'container said: hello from a container'
     Assert-Says 'after an idle minute \d'
     Assert-Loopback (Section 'while running:' 'after stop:') $port
-    $after = Section 'after stop:' 'done'
+    $after = (Section 'after stop:' 'done') -split "`n" | Where-Object { $_ -notmatch "dockerd .*$others" } | Out-String
     Assert 'after stop nothing listens and no socat or own dockerd runs' ($after.Length -gt 0 -and $after -notmatch "[^\d]$port\s|socat|--data-root")
 }
 

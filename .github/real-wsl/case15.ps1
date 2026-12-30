@@ -16,10 +16,10 @@ $port = Port-Of $first
 Root "docker -H tcp://127.0.0.1:$port run -d --name survivor alpine sleep 3000" | Out-Null
 Assert 'before: the container of the first program runs' ((Containers $port) -eq 'survivor')
 Start-Library second "-Dmode=stop -Dinstance=BBaaaaaa $quiet"
-Wait-For '' 
+Wait-For ''
 $second = $out
 Assert "the second took another port ($(Port-Of $second)) than the first ($port)" ((Port-Of $second) -and (Port-Of $second) -ne $port)
-Assert-Works own
+Assert-Works own '/instances/Aaaaaaaa/'
 Assert 'the daemon of the first and its container still run' (@(Daemons).Count -eq 1 -and (Containers $port) -eq 'survivor')
 
 Write-Host '===== the same race with a port that looks free: both start at once'
@@ -41,7 +41,7 @@ Start-Sleep 15
 Assert 'before: the dockerd of the user answers' ("$(Root "docker -H tcp://127.0.0.1:$wanted info --format '{{.DockerRootDir}}'")".Trim() -eq '/srv/users-own')
 Start-Library beside "-Dmode=stop -Dinstance=Aabbbbbb $quiet"
 Wait-For ''
-Assert-Works own
+Assert-Works own '/srv/users-own'
 Assert "it took another port than $wanted" ((Port-Of $out) -ne $wanted)
 Assert 'the dockerd of the user still answers' ("$(Root "docker -H tcp://127.0.0.1:$wanted info --format '{{.DockerRootDir}}'")".Trim() -eq '/srv/users-own')
 Finish
