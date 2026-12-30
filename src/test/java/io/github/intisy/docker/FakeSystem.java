@@ -36,6 +36,7 @@ final class FakeSystem implements ProcessStarter {
     }
 
     private boolean daemonsIgnoreSignals;
+    private boolean daemonsNeverEnd;
     private final Map<String, Answer> answers = new LinkedHashMap<>();
     private final Map<String, Deque<String>> turns = new LinkedHashMap<>();
     private final List<String> longRunning = new ArrayList<>();
@@ -137,6 +138,12 @@ final class FakeSystem implements ProcessStarter {
         return this;
     }
 
+    /** Makes a dockerd outlive its signals, its closed input and the wait for it. */
+    FakeSystem daemonsNeverEnd() {
+        daemonsNeverEnd = true;
+        return daemonsIgnoreSignals();
+    }
+
     /** Does what {@code pkill -f} does in WSL to the dockerd behind a command that still runs. */
     private void killMatchingDaemons(String line) {
         Matcher pkill = Pattern.compile("-c (?!trap).*pkill -f '([^']*)'").matcher(line);
@@ -151,7 +158,7 @@ final class FakeSystem implements ProcessStarter {
                 .map(process -> process.input.toString()).collect(Collectors.joining());
     }
 
-    private static final class FakeProcess extends Process {
+    private final class FakeProcess extends Process {
         private final String line;
         private final Answer answer;
         private final ByteArrayInputStream output;
@@ -203,7 +210,7 @@ final class FakeSystem implements ProcessStarter {
                 cutShort = true;
                 throw new InterruptedException();
             }
-            return true;
+            return !(daemonsNeverEnd && line.contains("sudo -n dockerd -H"));
         }
 
         @Override

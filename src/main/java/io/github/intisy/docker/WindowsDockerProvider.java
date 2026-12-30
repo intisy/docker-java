@@ -65,6 +65,7 @@ public class WindowsDockerProvider extends DockerProvider {
     private static final int FIRST_OWN_PORT = FORWARDED_PORT + 1;
     private static final int OWN_PORTS = 999;
     private static final int PORT_ATTEMPTS = 5;
+    private static final String KEPT = "because";
     /**
      * Runs socat until socat or the standard input ends, then kills it and the children that serve its
      * connections, which is why it gets a process group of its own. A command in the background reads
@@ -442,7 +443,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 log.info("Docker runs already (instance: {})", instanceId);
                 return;
             }
-            stopOwnWslDaemon();
+            endOwnWslDaemon();
             startStopped();
         }
     }
@@ -619,6 +620,7 @@ public class WindowsDockerProvider extends DockerProvider {
     private void startWsl2Docker() throws IOException, InterruptedException {
         ensureInstalled();
         
+        boolean isRestart = wslInstanceDirectory != null;
         boolean started = false;
         try {
             stopWithTheProgram();
@@ -628,7 +630,9 @@ public class WindowsDockerProvider extends DockerProvider {
             }
             started = true;
         } finally {
-            if (!started) {
+            if (!started && isRestart) {
+                endOwnWslDaemon();
+            } else if (!started) {
                 stopOwnWslDaemon();
                 forgetExitHook();
             }
@@ -643,7 +647,6 @@ public class WindowsDockerProvider extends DockerProvider {
         log.debug("WSL home directory: {}", wslHome);
         
         String wslBase = getWslBaseDirectory();
-        wslInstanceDirectory = null;
         String directory = wslHome + "/" + wslBase + "/instances/" + instanceId;
         String existingDocker = runWslCommand("pgrep -x dockerd", 5);
         if (!existingDocker.isEmpty()) {
@@ -1090,6 +1093,7 @@ public class WindowsDockerProvider extends DockerProvider {
         
         forgetExitHook();
         dockerClient = null;
+        stopOwnWslDaemon();
         if (usingExistingDaemon) {
             synchronized (EXISTING_DAEMON_LOCK) {
                 FORWARDER_USERS.remove(this);
@@ -1102,7 +1106,6 @@ public class WindowsDockerProvider extends DockerProvider {
             return;
         }
         
-        stopOwnWslDaemon();
         if (dockerProcess != null) {
             dockerProcess.destroy();
             try {
@@ -1160,9 +1163,8 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     /**
-     * Needs root, since dockerd made most of what is in there. A dockerd that ended while it started leaves
-     * its data directory mounted on itself. Leaves everything when the daemon still runs, and what else is
-     * mounted below the directory in any case.
+     * Needs root, since dockerd made most of what is in there, and keeps everything while the daemon runs
+     * or anything is mounted there.
      */
     private void removeWslInstanceDirectory() {
         String directory = wslInstanceDirectory;
@@ -1170,18 +1172,47 @@ public class WindowsDockerProvider extends DockerProvider {
         if (directory == null) {
             return;
         }
-        if (!directory.startsWith("/") || !directory.endsWith("/instances/" + instanceId)
-                || Arrays.asList(directory.split("/")).contains("..")) {
+        if (!isInstanceDirectory(directory, instanceId)) {
             log.warn("Not removing the unexpected directory {} in WSL ({})", directory, wslDistro);
             return;
         }
-        String isRunning = "pgrep -f " + daemonPattern() + " >/dev/null";
-        String result = runWslCommandAsRoot("for n in 1 2 3 4 5; do " + isRunning + " || break; sleep 1; done; "
-                + isRunning + " || { umount " + quoteForBash(directory + "/data") + " 2>/dev/null; rm -rf --one-file-system -- "
-                + quoteForBash(directory) + " " + wslLogFile() + "; }", 120);
-        if (!result.isEmpty()) {
+        String result = runWslCommandAsRoot(removeUnlessInUse(directory), 120);
+        if (result.startsWith(KEPT)) {
+            log.warn("Not removing {} in WSL ({}), {}. Run 'wsl --shutdown' before you delete it, since deleting it"
+                    + " while something is mounted there deletes the files of that mount.", directory, wslDistro, result);
+        } else if (!result.isEmpty()) {
             log.warn("Could not remove all of {} in WSL ({}): {}", directory, wslDistro, result);
         }
+    }
+
+    /**
+     * A volume can be a folder of the user that is mounted below the directory, and it stays mounted when
+     * dockerd ends before its containers. {@code rm --one-file-system} enters it when it is on the same disk,
+     * so the list of mounts decides. The umount is for the data directory, which a dockerd that ended while
+     * it started leaves mounted on itself; it fails while anything is mounted below.
+     *
+     * @implNote Without double quotes, which a Java process on Windows does not pass on intact. The empty IFS
+     * and {@code set -f} keep the unquoted variables whole instead. {@code printf %b} decodes the octal
+     * escapes of the list, such as {@code \040} for a space.
+     */
+    private String removeUnlessInUse(String directory) {
+        String isRunning = "pgrep -f " + daemonPattern() + " >/dev/null";
+        String keep = "echo " + KEPT;
+        return "for n in 1 2 3 4 5; do " + isRunning + " || break; sleep 1; done; "
+                + "if " + isRunning + "; then " + keep + " its dockerd still runs; exit; fi; "
+                + "set -f; IFS=; directory=" + quoteForBash(directory) + "; umount $directory/data 2>/dev/null; "
+                + "resolved=$(realpath -e -- $directory) || { " + keep + " its path cannot be resolved; exit; }; "
+                + "count=0; while IFS=' ' read -r device point rest || [ ${#device} -gt 0 ]; do "
+                + "count=$((count+1)); printf -v point %b $point/; "
+                + "if [ ${point:0:${#resolved}+1} = $resolved/ ]; then " + keep + " this is mounted: $point; exit; fi; "
+                + "done </proc/self/mounts; "
+                + "if [ $count -eq 0 ]; then " + keep + " the mounts cannot be read; exit; fi; "
+                + "rm -rf --one-file-system -- " + quoteForBash(directory) + " " + wslLogFile();
+    }
+
+    static boolean isInstanceDirectory(String directory, String instanceId) {
+        return directory.startsWith("/") && directory.endsWith("/instances/" + instanceId)
+                && !Arrays.asList(directory.split("/")).contains("..");
     }
 
     private void stopWithTheProgram() {
