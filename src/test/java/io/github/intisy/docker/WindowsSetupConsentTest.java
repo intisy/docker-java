@@ -124,7 +124,7 @@ public class WindowsSetupConsentTest {
     @Test
     @DisplayName("without an answer the Docker service is not started")
     void noAnswerStartsNoService() {
-        FakeSystem system = dockerRunningInWsl().answer("test -S /var/run/docker.sock", 0, "no");
+        FakeSystem system = dockerRunningInWsl().answer("/proc/net/unix", 0, "no");
 
         startFails(system, NOBODY_ANSWERS);
 
@@ -137,7 +137,7 @@ public class WindowsSetupConsentTest {
     void autoSetupFalseTouchesNothing() {
         System.setProperty("docker.auto.setup", "false");
         FakeSystem system = dockerRunningInWsl()
-                .answer("test -S /var/run/docker.sock", 0, "no")
+                .answer("/proc/net/unix", 0, "no")
                 .answer("command -v socat", 0, "");
 
         startFails(system, YES);
@@ -224,7 +224,7 @@ public class WindowsSetupConsentTest {
     @DisplayName("the question names every step: service, socat and port")
     void oneQuestionNamesEveryStep() throws Exception {
         FakeSystem system = dockerRunningInWsl()
-                .answersInTurn("test -S /var/run/docker.sock", "no", "yes")
+                .answersInTurn("/proc/net/unix", "no", "yes")
                 .answersInTurn("command -v socat", "", "/usr/bin/socat");
         TestProvider provider = attached = new TestProvider(system, answering("port 2375", "y"));
 
