@@ -34,6 +34,7 @@ public class RealWsl {
             e.printStackTrace(System.out);
         } finally {
             System.out.println("PROBE listeners while running:\n" + inWsl("ss -tlnpH; pgrep -a socat; pgrep -a dockerd"));
+            System.out.println("PROBE Windows listeners:\n" + run("cmd", "/c", "netstat -an -p tcp | findstr LISTENING & netstat -an -p tcpv6 | findstr LISTENING"));
             provider.stop();
             Thread.sleep(3000);
             System.out.println("PROBE listeners after stop:\n" + inWsl("ss -tlnpH; pgrep -a socat; pgrep -a dockerd"));
@@ -41,7 +42,11 @@ public class RealWsl {
     }
 
     private static String inWsl(String command) throws Exception {
-        Process process = new ProcessBuilder("wsl", "-u", "root", "-e", "bash", "-c", command).redirectErrorStream(true).start();
+        return run("wsl", "-u", "root", "-e", "bash", "-c", command);
+    }
+
+    private static String run(String... command) throws Exception {
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         byte[] buffer = new byte[4096];
         try (InputStream in = process.getInputStream()) {
