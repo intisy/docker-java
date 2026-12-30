@@ -25,7 +25,16 @@ jobs:
           - { name: 5b manual command odd name, script: "manual.ps1 -user bob@corp.com -settings '-Ddocker.allow.system.changes=true'" }
           - { name: 6 foreign rule, script: case6.ps1 }
           - { name: 7 forwarding off, script: case7.ps1 }
-          - { name: 8 forwarder of the last release, script: case8.ps1 }
+          - { name: 8 killed hard, script: case8.ps1 }
+          - { name: 9 exit without stop, script: case9.ps1 }
+          - { name: 10 interrupted start, script: case10.ps1 }
+          - { name: 11 socket active, script: case11.ps1 }
+          - { name: 12 two distributions, script: case12.ps1 }
+          - { name: 13 notices, script: case13.ps1 }
+          - { name: old code case 8, script: old.ps1 -case case8 }
+          - { name: old code case 9, script: old.ps1 -case case9 }
+          - { name: old code case 10, script: old.ps1 -case case10 }
+          - { name: old code case 11, script: old.ps1 -case case11 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

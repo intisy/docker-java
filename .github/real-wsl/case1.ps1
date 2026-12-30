@@ -3,7 +3,8 @@ Install-Ubuntu
 Snapshot before
 Run-Library nothing-set
 Snapshot after
-Compare-Snapshots before after
-Get-Content $work\after.txt
-
-exit 0
+Assert-Says 'PROBE console=false'
+Assert-Says 'start failed: RuntimeException: Docker is not installed in WSL'
+Assert-Says 'Set -Ddocker.allow.system.changes=true'
+Assert-Unchanged
+Finish

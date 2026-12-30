@@ -1,0 +1,19 @@
+. $PSScriptRoot\lib.ps1
+Install-Ubuntu
+Install-Docker
+Allow-Dockerd
+Keep-Running
+foreach ($kind in 'forwarder', 'own-daemon') {
+    $setting = if ($kind -eq 'forwarder') { '-Ddocker.allow.system.changes=true' } else { '-Ddocker.auto.setup=false' }
+    $pattern = if ($kind -eq 'forwarder') { 'socat' } else { 'data-root' }
+    $method = if ($kind -eq 'forwarder') { 'isForwarderAnswering' } else { 'startOwnWslDaemon' }
+    if ($kind -eq 'own-daemon') { $method = 'pause' }
+    Run-Library "interrupt-$kind" "-Dmode=interrupt -DinterruptIn=$method $setting"
+    Assert-Says "PROBE interrupts in $method"
+    Assert-Says 'start failed: InterruptedException'
+    $after = Section 'after interrupt, without stop:' 'none'
+    Assert 'already gone while the program still runs' ($after.Length -gt 0 -and $after -notmatch ':(2[3-9]\d\d|3[0-2]\d\d|33[0-7]\d)\s|socat|--data-root')
+    Assert-NothingLeft
+    Assert 'the Docker service still runs' ((Service-State docker.service) -eq 'active')
+}
+Finish

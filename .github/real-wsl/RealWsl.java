@@ -1,59 +1,96 @@
 import io.github.intisy.docker.DockerClient;
 import io.github.intisy.docker.DockerProvider;
 
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 public class RealWsl {
     public static void main(String[] args) throws Exception {
+        String mode = System.getProperty("mode", "stop");
         System.out.println("PROBE console=" + (System.console() != null));
+        System.out.println("PROBE pid " + ProcessHandle.current().pid());
         DockerProvider provider = DockerProvider.get();
+        if (mode.startsWith("interrupt")) {
+            interruptOnceIn(System.getProperty("interruptIn"), Thread.currentThread());
+        }
         try {
             provider.start();
         } catch (Exception e) {
             System.out.println("PROBE start failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            if (mode.equals("interrupt")) {
+                Thread.sleep(3000);
+                System.out.println("PROBE after interrupt, without stop:");
+                listListeners();
+                Thread.sleep(1000);
+            }
             return;
         }
-        try {
-            System.out.println("PROBE host " + provider.getDockerHost());
-            DockerClient client = provider.getClient();
-            System.out.println("PROBE version " + client.version().exec().getVersion());
-            System.out.println("PROBE existing containers " + client.listContainers().withShowAll(true).exec().stream()
-                    .map(container -> String.join(",", container.getNames())).collect(java.util.stream.Collectors.toList()));
-            client.pullImage("alpine").withTag("latest").exec(5, TimeUnit.MINUTES);
-            String id = client.createContainer("alpine:latest").withCmd("echo", "hello from a container").exec().getId();
-            client.startContainer(id).exec();
-            client.waitContainer(id).exec();
-            System.out.println("PROBE container said: " + client.logs(id).withStdout(true).exec().trim());
-            client.removeContainer(id).exec();
-            Thread.sleep(60000);
-            System.out.println("PROBE version after an idle minute " + client.version().exec().getVersion());
-        } catch (Exception e) {
-            System.out.println("PROBE client failed: " + e);
-            e.printStackTrace(System.out);
-        } finally {
-            System.out.println("PROBE listeners while running:\n" + inWsl("ss -tlnpH; pgrep -a socat; pgrep -a dockerd"));
-            System.out.println("PROBE Windows listeners:\n" + run("cmd", "/c", "netstat -an -p tcp | findstr LISTENING & netstat -an -p tcpv6 | findstr LISTENING"));
-            provider.stop();
-            Thread.sleep(3000);
-            System.out.println("PROBE listeners after stop:\n" + inWsl("ss -tlnpH; pgrep -a socat; pgrep -a dockerd"));
+        System.out.println("PROBE host " + provider.getDockerHost());
+        useDocker(provider.getClient());
+        if (mode.equals("hold")) {
+            System.out.println("PROBE ready");
+            Thread.sleep(600000);
         }
+        if (mode.equals("exit")) {
+            System.out.println("PROBE ends without stop");
+            System.exit(0);
+        }
+        Thread.sleep(60000);
+        System.out.println("PROBE version after an idle minute " + provider.getClient().version().exec().getVersion());
+        System.out.println("PROBE while running:");
+        listListeners();
+        provider.stop();
+        Thread.sleep(3000);
+        System.out.println("PROBE after stop:");
+        listListeners();
+        System.out.println("PROBE done");
     }
 
-    private static String inWsl(String command) throws Exception {
-        return run("wsl", "-u", "root", "-e", "bash", "-c", command);
+    private static void useDocker(DockerClient client) throws Exception {
+        System.out.println("PROBE version " + client.version().exec().getVersion());
+        System.out.println("PROBE existing containers " + client.listContainers().withShowAll(true).exec().stream()
+                .map(container -> String.join(",", container.getNames())).collect(Collectors.toList()));
+        client.pullImage("alpine").withTag("latest").exec(5, TimeUnit.MINUTES);
+        String id = client.createContainer("alpine:latest").withCmd("echo", "hello from a container").exec().getId();
+        client.startContainer(id).exec();
+        client.waitContainer(id).exec();
+        System.out.println("PROBE container said: " + client.logs(id).withStdout(true).exec().trim());
+        client.removeContainer(id).exec();
+    }
+
+    private static void interruptOnceIn(String method, Thread starter) {
+        Thread watcher = new Thread(() -> {
+            while (Arrays.stream(starter.getStackTrace()).noneMatch(frame -> frame.getMethodName().equals(method))) {
+                Thread.onSpinWait();
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                return;
+            }
+            System.out.println("PROBE interrupts in " + method);
+            starter.interrupt();
+        });
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
+    private static void listListeners() throws Exception {
+        for (String line : run("wsl", "-u", "root", "-e", "bash", "-c", "ss -tlnpH; pgrep -a -x socat; pgrep -a -x dockerd").split("\\R")) {
+            System.out.println("  WSL " + line);
+        }
+        for (String line : run("cmd", "/c", "netstat -an | findstr LISTENING").split("\\R")) {
+            System.out.println("  WINDOWS " + line);
+        }
     }
 
     private static String run(String... command) throws Exception {
         Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        byte[] buffer = new byte[4096];
+        process.getOutputStream().close();
         try (InputStream in = process.getInputStream()) {
-            for (int n; (n = in.read(buffer)) > 0; ) {
-                output.write(buffer, 0, n);
-            }
+            return new String(in.readAllBytes());
         }
-        return output.toString();
     }
 }

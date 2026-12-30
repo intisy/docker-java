@@ -8,8 +8,11 @@ $command = [regex]::Match((Get-Content $work\refused.log -Raw), 'PROBE start fai
 "PRINTED: $command"
 RootScript "echo '%sudo ALL=(ALL) NOPASSWD: /usr/bin/tee, /usr/bin/chmod' > /etc/sudoers.d/zz-test; chmod 440 /etc/sudoers.d/zz-test"
 UserScript $command
-RootScript "rm /etc/sudoers.d/zz-test; visudo -c && echo visudo-passes; ls -la /etc/sudoers.d"
-UserScript "whoami; id -u; sudo -n dockerd --version && echo 'dockerd allowed'; sudo -n id || echo 'everything else refused'"
+Assert-Says "start failed"
+Root "rm /etc/sudoers.d/zz-test; visudo -c"; Assert "visudo accepts it" ($LASTEXITCODE -eq 0)
+$may = (UserScript "sudo -n dockerd --version >/dev/null && echo dockerd-allowed; sudo -n id 2>/dev/null || echo rest-refused") -join ' '
+Assert 'the rule works for this user and allows dockerd only' ($may -eq 'dockerd-allowed rest-refused')
 Run-Library with-rule
-
-exit 0
+$out = $out -replace '(?m)^.*WINDOWS.*127\.0\.0\.1:2375 .*$', ''
+Assert-Works own
+Finish

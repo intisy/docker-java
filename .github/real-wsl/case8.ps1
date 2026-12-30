@@ -1,13 +1,16 @@
-git worktree add "$env:RUNNER_TEMP\release" 1.3.0
-Push-Location "$env:RUNNER_TEMP\release"
-$env:JAVA_HOME = $env:JAVA_HOME_17_X64
-./gradlew.bat shadowJar --no-daemon -q
-Pop-Location
-$env:LIBRARY_JAR = (Get-ChildItem "$env:RUNNER_TEMP\release\build\libs\*.jar" | Sort-Object Length | Select-Object -Last 1).FullName
-"LIBRARY $env:LIBRARY_JAR"
 . $PSScriptRoot\lib.ps1
 Install-Ubuntu
 Install-Docker
-RootScript "echo 'alice ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/nopasswd-alice; chmod 440 /etc/sudoers.d/nopasswd-alice"
-Run-Library last-release
-exit 0
+Allow-Dockerd
+Keep-Running
+foreach ($kind in 'forwarder', 'own-daemon') {
+    $setting = if ($kind -eq 'forwarder') { '-Ddocker.allow.system.changes=true' } else { '-Ddocker.auto.setup=false' }
+    $pattern = if ($kind -eq 'forwarder') { 'socat' } else { 'data-root' }
+    Start-Library "kill-$kind" "-Dmode=hold $setting"
+    Wait-For 'PROBE ready'
+    Assert-Running $kind $pattern
+    Kill-Library
+    Assert-NothingLeft
+    Assert 'the Docker service still runs' ((Service-State docker.service) -eq 'active')
+}
+Finish
