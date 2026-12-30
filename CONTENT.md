@@ -64,7 +64,8 @@ To talk to a daemon that already runs, use `DockerClient.createDefault()` withou
 
 In WSL2 and on macOS the daemon listens on a TCP port of 127.0.0.1, without TLS and without a password. Every program and
 user on the same computer can control it, which amounts to root in WSL or in the virtual machine. It does not
-listen on the network.
+listen on the network, and since version 1.4.0 the daemon in WSL2 is reachable from Windows as `localhost` only, no
+longer through the address of WSL.
 
 WSL2 passes the port on to Windows through `localhostForwarding`, which is on by default. If you switched it off in
 `%UserProfile%\.wslconfig`, set `localhostForwarding=true` below `[wsl2]` and run `wsl --shutdown`.
@@ -87,10 +88,13 @@ sudo rm /etc/sudoers.d/dockerd
 
 - `nopasswd-` followed by your user name lets your user run every command as root. It came with the NVIDIA Container
   Toolkit, and the library no longer needs it.
-- `dockerd` lets your user run `dockerd` as root. While it exists, `start()` uses it without asking, also with
-  `docker.auto.setup=false`. Without it the library asks before it adds it again.
+- `dockerd` lets your user run `dockerd` as root. A rule you added by hand after an error message is in
+  `docker-java-dockerd`.
 
-On Windows the library may need to do one of these, and does none of them without a yes:
+With any of these rules `start()` runs `dockerd` as root without asking, also with `docker.auto.setup=false`. Only when
+all of them are gone does the library ask again.
+
+On Windows the library may need to do one of these, and does none of them without a yes (the two exceptions are below):
 
 - install Ubuntu in WSL2, or enable a Windows feature, as administrator
 - install Docker in WSL2 as root
@@ -109,8 +113,15 @@ A program without a console, such as a service or a window application, therefor
 agreed. Where a change is needed and nobody agreed, the call fails, and the message says what to set or what to run
 yourself.
 
-`-Ddocker.auto.setup=false` still means never, whatever else is set. `-Ddocker.auto.setup=true` is not a consent: it is
+`-Ddocker.auto.setup=false` still means never, whatever else is set, and silences the question that otherwise comes on
+every `start()` when Docker is already installed in WSL2. `-Ddocker.auto.setup=true` is not a consent: it is
 the same as leaving it out.
+
+Two things run as root in WSL2 without a question, whatever is set: `start()` runs `dockerd` through a `sudo` rule that
+already exists, and `stop()` ends the `dockerd` that the library itself started.
+
+If nobody agrees to use the Docker already installed in WSL2, the library starts a separate daemon, in which that
+Docker's images and containers are not visible, and logs a warning.
 
 ## Settings
 
