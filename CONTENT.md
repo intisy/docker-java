@@ -62,10 +62,33 @@ To talk to a daemon that already runs, use `DockerClient.createDefault()` withou
 | Windows without administrator | runs Docker inside WSL2 and installs it there with the script from get.docker.com |
 | macOS | downloads Lima, creates an Ubuntu virtual machine and installs Docker in it |
 
-In WSL2 and on macOS the daemon listens on TCP without TLS and without a password. Whoever reaches the port controls
-Docker, which amounts to root in WSL or in the virtual machine.
+In WSL2 and on macOS the daemon listens on a TCP port of 127.0.0.1, without TLS and without a password. Every program and
+user on the same computer can control it, which amounts to root in WSL or in the virtual machine. It does not
+listen on the network.
+
+WSL2 passes the port on to Windows through `localhostForwarding`, which is on by default. If you switched it off in
+`%UserProfile%\.wslconfig`, set `localhostForwarding=true` below `[wsl2]` and run `wsl --shutdown`.
 
 ## Consent to system changes
+
+**If you used version 1.3.0 or earlier:** it took a missing answer as yes, so it may have written `sudo` rules without
+asking, and an update does not remove them. See them inside WSL with:
+
+```bash
+sudo grep -r NOPASSWD /etc/sudoers.d
+```
+
+Remove those you do not want:
+
+```bash
+sudo rm "/etc/sudoers.d/nopasswd-$USER"
+sudo rm /etc/sudoers.d/dockerd
+```
+
+- `nopasswd-` followed by your user name lets your user run every command as root. It came with the NVIDIA Container
+  Toolkit, and the library no longer needs it.
+- `dockerd` lets your user run `dockerd` as root. While it exists, `start()` uses it without asking, also with
+  `docker.auto.setup=false`. Without it the library asks before it adds it again.
 
 On Windows the library may need to do one of these, and does none of them without a yes:
 
@@ -88,29 +111,6 @@ yourself.
 
 `-Ddocker.auto.setup=false` still means never, whatever else is set. `-Ddocker.auto.setup=true` is not a consent: it is
 the same as leaving it out.
-
-Once the `dockerd` rule exists, `start()` uses it without asking again.
-
-Version 1.3.0 and earlier took a missing answer as yes.
-
-### Remove the `sudo` rule of an earlier version
-
-Up to 1.3.0, installing the NVIDIA Container Toolkit wrote a rule that lets your WSL user run every command as root
-without a password. The library no longer needs it, and an update does not remove it. Look for it inside WSL:
-
-```bash
-sudo grep -r "NOPASSWD: ALL" /etc/sudoers.d
-```
-
-If this names the file `/etc/sudoers.d/nopasswd-` followed by your user name, and you did not write it yourself, remove
-it:
-
-```bash
-sudo rm "/etc/sudoers.d/nopasswd-$USER"
-```
-
-The rule for `dockerd` is in `/etc/sudoers.d/dockerd`. The library still needs it to start Docker in WSL2; remove it the
-same way when you stop using the library.
 
 ## Settings
 
