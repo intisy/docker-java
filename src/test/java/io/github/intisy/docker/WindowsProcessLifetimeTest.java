@@ -7,8 +7,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -52,7 +54,7 @@ public class WindowsProcessLifetimeTest {
                 .answer("sudo -n dockerd --version", 0, "yes")
                 .answer("echo $HOME", 0, "/home/alice")
                 .keepsRunning("sudo -n dockerd -H")
-                .keepsRunning("read -r");
+                .keepsRunning("read -r && exit");
     }
 
     private static String end(TestProvider provider) {
@@ -343,6 +345,68 @@ public class WindowsProcessLifetimeTest {
         assertEquals(1, daemonsOf(system).size());
         assertEquals(2, system.runningCommands().size());
         assertEquals(1, provider.exitHooks.size());
+        assertEquals(Collections.emptyList(), system.commandsContaining("rm -rf"));
+        provider.stop();
+        assertEquals(1, system.commandsContaining("rm -rf").size());
+    }
+
+    @Test
+    @DisplayName("a restart that fails keeps the folder with the images and volumes until stop or the end of the program")
+    void failedRestartKeepsFolder() throws Exception {
+        FakeSystem system = ownDaemon();
+        provider = ownDaemonProvider(system);
+        provider.start();
+        system.start("wsl", "-c", "pkill -f '^dockerd '");
+        system.failsToStart("sudo -n dockerd -H");
+
+        assertThrows(IOException.class, () -> provider.start());
+
+        assertNothingRuns(system);
+        assertEquals(Collections.emptyList(), system.commandsContaining("rm -rf"));
+        assertEquals(1, provider.exitHooks.size());
+        provider.exitHooks.get(0).run();
+        assertEquals(1, system.commandsContaining("rm -rf").size());
+    }
+
+    @Test
+    @DisplayName("a restart that then uses the Docker of WSL still lets stop remove the folder")
+    void restartOnInstalledDocker() throws Exception {
+        FakeSystem system = dockerInWsl().answer("sudo -n dockerd --version", 0, "yes")
+                .answer("echo $HOME", 0, "/home/alice").keepsRunning("sudo -n dockerd -H").keepsRunning("read -r && exit");
+        boolean[] agreed = {false};
+        provider = new TestProvider(system, new SetupConsent(question -> agreed[0] ? "y" : null));
+        provider.ownDaemonAnswers = true;
+        provider.start();
+        system.start("wsl", "-c", "pkill -f '^dockerd '");
+        agreed[0] = true;
+        provider.start();
+        assertEquals("tcp://localhost:2375", provider.getDockerHost());
+
+        provider.stop();
+
+        assertNothingRuns(system);
+        assertEquals(1, system.commandsContaining("rm -rf").size());
+    }
+
+    @Test
+    @DisplayName("the guard is not dismissed while the daemon still runs")
+    void guardOutlivesStubbornDaemon() throws Exception {
+        FakeSystem system = ownDaemon().daemonsNeverEnd();
+        provider = ownDaemonProvider(system);
+        provider.start();
+
+        provider.stop();
+
+        assertEquals("", system.inputOf("read -r && exit"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"/home/a/.docker-java/instances/12345678, true", "/home/a/.docker-java/instances/87654321, false",
+            "/home/a/.docker-java/instances, false", "/home/a, false", "/, false", "home/instances/12345678, false",
+            "/home/../instances/12345678, false", "/home/a/x12345678, false"})
+    @DisplayName("only the folder of this instance is one to remove")
+    void isInstanceDirectory(String directory, boolean expected) {
+        assertEquals(expected, WindowsDockerProvider.isInstanceDirectory(directory, "12345678"));
     }
 
     @Test
@@ -446,11 +510,13 @@ public class WindowsProcessLifetimeTest {
         List<String> asRoot = system.rootCommands().subList(before, system.rootCommands().size());
         assertEquals(2, asRoot.size());
         assertEquals(1, asRoot.stream().filter(command -> command.contains(end(provider))).count());
-        String running = "pgrep -f '^dockerd .*/instances/" + id + "/' >/dev/null";
-        assertEquals("wsl -d Ubuntu -u root -e bash -c for n in 1 2 3 4 5; do " + running + " || break; sleep 1; done; " + running
-                + " || { umount '/home/alice/.docker-java/instances/" + id + "/data' 2>/dev/null; rm -rf --one-file-system -- '/home/alice/.docker-java/instances/" + id + "' /tmp/docker-java-" + id + ".log; }", asRoot.get(1));
+        assertTrue(asRoot.get(1).contains(" pgrep -f '^dockerd .*/instances/" + id + "/' "), asRoot.get(1));
+        assertTrue(asRoot.get(1).endsWith("rm -rf --one-file-system -- '/home/alice/.docker-java/instances/" + id
+                + "' /tmp/docker-java-" + id + ".log"), asRoot.get(1));
+        assertFalse(asRoot.get(1).contains("\""), "Java on Windows does not pass double quotes on");
+        assertFalse(asRoot.get(1).contains("umount -l"), "a lazy umount hides a mount that still exists");
         assertEquals(1, system.commandsContaining("rm -rf").size());
-        assertEquals("\n", system.inputOf("read -r"));
+        assertEquals("\n", system.inputOf("read -r && exit"));
     }
 
     @ParameterizedTest
