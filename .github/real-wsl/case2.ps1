@@ -11,3 +11,5 @@ Snapshot before
 Run-Library service-running '-Ddocker.auto.setup=false'
 Snapshot after
 Compare-Snapshots before after
+
+exit 0

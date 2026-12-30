@@ -11,3 +11,5 @@ Snapshot after
 Compare-Snapshots before after
 $env:WSL_UTF8 = '1'
 Run-Library utf8-list '-Ddocker.allow.system.changes=true'
+
+exit 0

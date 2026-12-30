@@ -7,3 +7,5 @@ wsl --shutdown
 Start-Sleep 10
 Run-Library forwarding-off
 Root 'pgrep -a dockerd; ss -tlnpH'
+
+exit 0

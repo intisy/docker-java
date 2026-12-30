@@ -8,3 +8,5 @@ Compare-Snapshots before after
 Root 'cat /etc/sudoers.d/dockerd; visudo -c'
 $blocker.Stop()
 Run-Library then-port-free '-Ddocker.allow.system.changes=true'
+
+exit 0

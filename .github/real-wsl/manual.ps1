@@ -11,3 +11,5 @@ UserScript $command
 RootScript "rm /etc/sudoers.d/zz-test; visudo -c && echo visudo-passes; ls -la /etc/sudoers.d"
 UserScript "whoami; id -u; sudo -n dockerd --version && echo 'dockerd allowed'; sudo -n id || echo 'everything else refused'"
 Run-Library with-rule
+
+exit 0

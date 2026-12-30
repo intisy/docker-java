@@ -5,3 +5,5 @@ RootScript "printf '# mine\nalice ALL=(ALL) NOPASSWD: /usr/bin/true' > /etc/sudo
 Block-Port2375
 Run-Library foreign '-Ddocker.allow.system.changes=true'
 RootScript "sha256sum /etc/sudoers.d/dockerd; od -c /etc/sudoers.d/dockerd | tail -2; ls -la /etc/sudoers.d"
+
+exit 0

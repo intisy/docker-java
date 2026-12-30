@@ -35,10 +35,10 @@ function Install-Docker {
 
 function Snapshot([string]$name) {
     RootScript @'
-echo '--- sudoers'; ls -la /etc/sudoers.d /etc/sudoers; sha256sum /etc/sudoers.d/* /etc/sudoers
+echo '--- sudoers'; ls -la /etc/sudoers.d /etc/sudoers | grep -v ' [.][.]$'; sha256sum /etc/sudoers.d/* /etc/sudoers
 echo '--- packages'; dpkg-query -W | sha256sum; dpkg-query -W | wc -l
 echo '--- listeners'; ss -tlnH | sort
-echo '--- etc'; find /etc -type f -printf '%p %s %T@\n' | sort | sha256sum
+echo '--- etc'; find /etc | sort | sha256sum; find /etc -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
 echo '--- docker'; systemctl is-active docker docker.socket; pgrep -a dockerd; pgrep -a socat; command -v socat; getent group docker
 '@ | Set-Content "$work\$name.txt"
     (Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -ge 2375 -and $_.LocalPort -le 3374 } | ForEach-Object { "windows listens $($_.LocalAddress):$($_.LocalPort)" }) | Add-Content "$work\$name.txt"
