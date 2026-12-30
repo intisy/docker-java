@@ -43,7 +43,7 @@ final class FakeSystem implements ProcessStarter {
                 .answer("wsl -l -v", 0, "  NAME STATE VERSION\n* Ubuntu Running 2\n", StandardCharsets.UTF_16LE)
                 .answer("command -v dockerd", 0, "/usr/bin/dockerd")
                 .answer("whoami", 0, "alice")
-                .answer("test -S /var/run/docker.sock", 0, "yes")
+                .answer("/proc/net/unix", 0, "yes")
                 .answer("sudo -n dockerd --version", 0, "no")
                 .answer("sudo -n true", 0, "no");
     }

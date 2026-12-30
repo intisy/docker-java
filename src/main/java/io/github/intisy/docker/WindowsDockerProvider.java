@@ -203,7 +203,7 @@ public class WindowsDockerProvider extends DockerProvider {
             log.debug("dockerd check exit code: {}, output: {}", exitCode, dockerd);
             
             if (exitCode != 0 || dockerd.isEmpty()) {
-                log.info("Docker not found in WSL2. Installing...");
+                log.info("Docker not found in WSL2");
                 installDockerInWsl2();
             } else {
                 log.info("Docker is already installed in WSL2 at: {}", dockerd);
@@ -746,7 +746,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 return true;
             }
             try {
-                boolean serviceRuns = isDockerSocketPresent();
+                boolean serviceRuns = isDockerListening();
                 boolean socatInstalled = isSocatInstalled();
                 if (!consent.isGiven(forwarderQuestion(serviceRuns, socatInstalled))) {
                     log.warn("Not using the Docker installed in WSL ({}), since nobody agreed to it. A separate daemon is used,"
@@ -783,8 +783,12 @@ public class WindowsDockerProvider extends DockerProvider {
         dockerPort = FORWARDED_PORT;
     }
 
-    private boolean isDockerSocketPresent() {
-        return "yes".equals(runWslCommand("test -S /var/run/docker.sock && echo yes || echo no", false, 5));
+    /**
+     * @implNote The socket file outlives a stopped service, so the kernel's list of open sockets is asked.
+     */
+    private boolean isDockerListening() {
+        return "yes".equals(runWslCommand(
+                "grep -qE ' (/var)?/run/docker[.]sock$' /proc/net/unix && echo yes || echo no", false, 5));
     }
 
     private boolean startDockerService() throws InterruptedException {
@@ -792,7 +796,7 @@ public class WindowsDockerProvider extends DockerProvider {
         String startResult = runWslCommandAsRoot("service docker start 2>&1", 30);
         log.debug("Docker service start result: {}", startResult);
         pause(3000);
-        return isDockerSocketPresent();
+        return isDockerListening();
     }
 
     private boolean isSocatInstalled() {
