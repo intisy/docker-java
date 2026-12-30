@@ -4,7 +4,10 @@ Install-Docker
 Allow-Dockerd
 Root 'systemctl is-enabled docker.service'
 foreach ($start in 'normal', 'slow') {
-    if ($start -eq 'slow') { RootScript "mkdir -p /etc/systemd/system/docker.service.d; printf '[Service]\nExecStartPre=/bin/sleep 25\n' > /etc/systemd/system/docker.service.d/slow.conf" }
+    if ($start -eq 'slow') {
+        Root 'mkdir -p /etc/systemd/system/docker.service.d; printf ''[Service]\nExecStartPre=/bin/sleep 25\n'' > /etc/systemd/system/docker.service.d/slow.conf; sync'
+        Assert 'the service is slowed down' ((Root 'cat /etc/systemd/system/docker.service.d/slow.conf') -contains 'ExecStartPre=/bin/sleep 25')
+    }
     foreach ($try in 1..3) {
         wsl --shutdown
         Start-Sleep 5
