@@ -28,10 +28,8 @@ final class ProcessRunner {
     private ProcessRunner() {
     }
 
-    static Result run(long timeoutMillis, String... command) throws IOException {
-        ProcessBuilder processBuilder = new ProcessBuilder(command);
-        processBuilder.redirectErrorStream(true);
-        Process process = processBuilder.start();
+    static Result run(ProcessStarter processes, long timeoutMillis, String... command) throws IOException {
+        Process process = processes.start(command);
 
         final StringBuilder output = new StringBuilder();
         Thread drainer = new Thread(new Runnable() {

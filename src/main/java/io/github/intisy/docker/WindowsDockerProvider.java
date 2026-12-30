@@ -12,6 +12,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -23,13 +24,13 @@ import static io.github.intisy.docker.IOUtils.readAllBytes;
  * Supports multiple simultaneous instances.
  * <p>
  * When running without administrator privileges, the provider will attempt to use WSL2.
- * If one-time setup is needed (e.g. installing a WSL distro, installing Docker in WSL,
- * or configuring passwordless sudo), the user is prompted with an optional auto-setup dialog.
- * <p>
- * The auto-setup prompt can be controlled via the {@code docker.auto.setup} system property:
+ * One-time setup that changes the system (installing a WSL distro, installing Docker or socat in WSL,
+ * adding a sudo rule for dockerd, enabling a Windows feature) needs the user's consent, controlled
+ * by the {@code docker.auto.setup} system property:
  * <ul>
- *   <li>{@code "true"} (default) - show interactive prompt offering automatic setup</li>
- *   <li>{@code "false"} - skip prompt, always show manual commands instead</li>
+ *   <li>unset (default) - ask on the console; without a console or an answer nothing is changed</li>
+ *   <li>{@code "true"} - consent, without asking</li>
+ *   <li>{@code "false"} - never; the exception says what to run instead</li>
  * </ul>
  *
  * @author Finn Birich
@@ -40,6 +41,9 @@ public class WindowsDockerProvider extends DockerProvider {
     private static final String DOCKER_DOWNLOAD_URL = "https://download.docker.com/win/static/stable/%s/docker-%s.zip";
     private static final Path DOCKER_PATH = DOCKER_DIR.resolve("docker/dockerd.exe");
     private static final Path DOCKER_VERSION_FILE = DOCKER_DIR.resolve(".docker-version");
+    private static final String DOCKERD_SUDO_RULE_COMMAND =
+            "echo \"$USER ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee /etc/sudoers.d/dockerd";
+    private static final Pattern LINUX_USER_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_.-]*");
 
     private final String instanceId;
     
@@ -53,8 +57,16 @@ public class WindowsDockerProvider extends DockerProvider {
     private Process dockerProcess;
     private boolean usingWsl2 = false;
     private String wslSocketPath;
+    private final ProcessStarter processes;
+    private final SetupConsent consent;
 
     public WindowsDockerProvider() {
+        this(ProcessStarter.SYSTEM, new SetupConsent());
+    }
+
+    WindowsDockerProvider(ProcessStarter processes, SetupConsent consent) {
+        this.processes = processes;
+        this.consent = consent;
         this.instanceId = UUID.randomUUID().toString().substring(0, 8);
         Path baseDir = getBaseDirectory();
         this.instanceDir = baseDir.resolve("instances").resolve(instanceId);
@@ -63,55 +75,6 @@ public class WindowsDockerProvider extends DockerProvider {
         this.dataDir = instanceDir.resolve("data");
         this.execDir = instanceDir.resolve("exec");
         log.debug("Created WindowsDockerProvider with instance ID: {}", instanceId);
-    }
-
-    /**
-     * Prompt the user for automatic setup. Returns true if the user agrees,
-     * false if they prefer to see the manual commands instead.
-     * <p>
-     * Controlled by the {@code docker.auto.setup} system property:
-     * <ul>
-     *   <li>{@code "true"} (default) - show interactive prompt</li>
-     *   <li>{@code "false"} - skip prompt, always show manual commands (old behavior)</li>
-     * </ul>
-     *
-     * @param description Human-readable explanation of what will be set up
-     * @return true if the user accepted automatic setup
-     */
-    private boolean promptForAutoSetup(String description) {
-        boolean autoSetup = Boolean.parseBoolean(System.getProperty("docker.auto.setup", "true"));
-        if (!autoSetup) {
-            return false;
-        }
-
-        log.info("");
-        log.info("=== One-Time Setup Required ===");
-        log.info(description);
-        log.info("");
-        log.info("Would you like to run this automatically? [Y/n]");
-        log.info("(Set -Ddocker.auto.setup=false to always show manual commands instead)");
-
-        try {
-            Console console = System.console();
-            String input;
-            if (console != null) {
-                input = console.readLine("> ");
-            } else {
-                BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
-                System.out.print("> ");
-                input = reader.readLine();
-            }
-
-            if (input == null) {
-                log.info("No interactive console available - defaulting to automatic setup (Y).");
-                return true;
-            }
-            input = input.trim().toLowerCase();
-            return input.isEmpty() || input.equals("y") || input.equals("yes");
-        } catch (IOException e) {
-            log.debug("Failed to read user input: {}", e.getMessage());
-            return false;
-        }
     }
 
     /**
@@ -124,9 +87,7 @@ public class WindowsDockerProvider extends DockerProvider {
      */
     private String runWslCommandAsRoot(String command, int timeoutSeconds) {
         try {
-            ProcessBuilder pb = new ProcessBuilder("wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", command);
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = processes.start("wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", command);
 
             StringBuilder output = new StringBuilder();
             Thread reader = new Thread(() -> {
@@ -209,9 +170,7 @@ public class WindowsDockerProvider extends DockerProvider {
         log.info("Checking Docker installation in WSL2 (distro: {})...", wslDistro);
         
         try {
-            ProcessBuilder checkPb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c", "command -v dockerd");
-            checkPb.redirectErrorStream(true);
-            Process checkProcess = checkPb.start();
+            Process checkProcess = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", "command -v dockerd");
             byte[] output = readAllBytes(checkProcess.getInputStream());
             int exitCode = checkProcess.waitFor();
             
@@ -253,8 +212,8 @@ public class WindowsDockerProvider extends DockerProvider {
      * Install NVIDIA Container Toolkit in WSL2.
      * This enables GPU passthrough to Docker containers.
      * <p>
-     * If passwordless sudo is not available, the user is prompted to allow automatic
-     * configuration via {@code wsl -u root}. If declined, manual instructions are shown.
+     * Runs as root through {@code wsl -u root} once the user consented (see the class description),
+     * and leaves no sudo rule behind.
      *
      * @throws IOException if installation fails
      */
@@ -263,69 +222,42 @@ public class WindowsDockerProvider extends DockerProvider {
             throw new IOException("NVIDIA Container Toolkit can only be installed in WSL2 mode");
         }
         
+        if (!consent.isGiven("The NVIDIA Container Toolkit needs to be installed in WSL (" + wslDistro + ").\n" +
+                "This adds NVIDIA's package repository and its key, installs nvidia-container-toolkit\n" +
+                "and configures Docker to use it, all as root inside WSL.")) {
+            printManualInstallInstructions();
+            throw new IOException(SetupConsent.refusal("The NVIDIA Container Toolkit is not installed in WSL (" + wslDistro + ").",
+                    "https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html"));
+        }
+
         log.info("Installing NVIDIA Container Toolkit in WSL2 (distro: {})...", wslDistro);
         log.info("This may take a few minutes...");
-        
-        if (!checkPasswordlessSudoForApt()) {
-            if (promptForAutoSetup("NVIDIA Container Toolkit installation requires passwordless sudo.\n" +
-                    "This will configure passwordless sudo for all commands in WSL (" + wslDistro + ").")) {
-                log.info("Configuring passwordless sudo in WSL ({})...", wslDistro);
-                String wslUser = runWslCommand("whoami", false, 5);
-                if (wslUser.isEmpty()) {
-                    throw new IOException("Could not determine WSL username.");
-                }
-                String sudoersCmd = String.format(
-                        "echo '%s ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/nopasswd-%s && chmod 440 /etc/sudoers.d/nopasswd-%s",
-                        wslUser, wslUser, wslUser);
-                String result = runWslCommandAsRoot(sudoersCmd, 10);
-                log.debug("Sudoers configuration result: {}", result);
 
-                if (!checkPasswordlessSudoForApt()) {
-                    log.error("Automatic sudoers configuration failed. Please configure manually.");
-                    printSudoersManualInstructions();
-                    throw new IOException("Failed to configure passwordless sudo automatically.");
-                }
-                log.info("Passwordless sudo configured successfully.");
-            } else {
-                log.error("NVIDIA Container Toolkit installation requires passwordless sudo.");
-                log.error("Please run this ONE-TIME setup in WSL ({}):", wslDistro);
-                log.error("");
-                log.error("  wsl -d {}", wslDistro);
-                log.error("  sudo bash -c 'echo \"$USER ALL=(ALL) NOPASSWD: ALL\" > /etc/sudoers.d/nopasswd-$USER'");
-                log.error("  sudo chmod 440 /etc/sudoers.d/nopasswd-$USER");
-                log.error("  exit");
-                log.error("");
-                log.error("Or install manually:");
-                printManualInstallInstructions();
-                throw new IOException("Passwordless sudo is required. Run the setup commands above in WSL.");
-            }
-        }
-        
         try {
             log.info("Adding NVIDIA GPG key...");
             String gpgKeyCmd = "curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | " +
-                    "sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg --yes 2>&1";
-            String gpgResult = runWslCommandWithTimeout(gpgKeyCmd, false, 60);
+                    "gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg --yes 2>&1";
+            String gpgResult = runWslCommandAsRoot(gpgKeyCmd, 60);
             log.debug("GPG key result: {}", gpgResult);
             
             log.info("Adding NVIDIA repository...");
             String repoCmd = "curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | " +
                     "sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | " +
-                    "sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null 2>&1 && echo ok";
-            String repoResult = runWslCommandWithTimeout(repoCmd, false, 60);
+                    "tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null 2>&1 && echo ok";
+            String repoResult = runWslCommandAsRoot(repoCmd, 60);
             log.debug("Repo add result: {}", repoResult);
             
             log.info("Updating package lists...");
-            String updateResult = runWslCommandWithTimeout("sudo apt-get update 2>&1", false, 180);
+            String updateResult = runWslCommandAsRoot("apt-get update 2>&1", 180);
             log.debug("apt update result: {}", updateResult);
             
             log.info("Installing nvidia-container-toolkit package...");
-            String installResult = runWslCommandWithTimeout(
-                    "sudo apt-get install -y nvidia-container-toolkit 2>&1", false, 600);
+            String installResult = runWslCommandAsRoot(
+                    "apt-get install -y nvidia-container-toolkit 2>&1", 600);
             log.debug("Install result: {}", installResult);
             
             log.info("Configuring Docker to use NVIDIA runtime...");
-            String configResult = runWslCommandWithTimeout("sudo nvidia-ctk runtime configure --runtime=docker 2>&1", false, 60);
+            String configResult = runWslCommandAsRoot("nvidia-ctk runtime configure --runtime=docker 2>&1", 60);
             log.debug("Config result: {}", configResult);
             
             if (isNvidiaContainerToolkitInstalled()) {
@@ -340,39 +272,6 @@ public class WindowsDockerProvider extends DockerProvider {
             printManualInstallInstructions();
             throw new IOException("Failed to install NVIDIA Container Toolkit: " + e.getMessage(), e);
         }
-    }
-
-    private boolean checkPasswordlessSudoForApt() {
-        try {
-            ProcessBuilder pb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c",
-                    "sudo -n true 2>/dev/null && echo yes || echo no");
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
-            byte[] output = readAllBytes(process.getInputStream());
-            boolean completed = process.waitFor(5, TimeUnit.SECONDS);
-
-            if (!completed) {
-                log.debug("sudo check timed out");
-                return false;
-            }
-
-            String result = new String(output).trim();
-            boolean hasPasswordlessSudo = "yes".equals(result);
-            log.debug("Passwordless sudo available: {}", hasPasswordlessSudo);
-            return hasPasswordlessSudo;
-        } catch (IOException | InterruptedException e) {
-            log.debug("Failed to check passwordless sudo: {}", e.getMessage());
-            return false;
-        }
-    }
-
-    private void printSudoersManualInstructions() {
-        log.error("Please run this ONE-TIME setup in WSL ({}):", wslDistro);
-        log.error("");
-        log.error("  wsl -d {}", wslDistro);
-        log.error("  sudo bash -c 'echo \"$USER ALL=(ALL) NOPASSWD: ALL\" > /etc/sudoers.d/nopasswd-$USER'");
-        log.error("  sudo chmod 440 /etc/sudoers.d/nopasswd-$USER");
-        log.error("  exit");
     }
 
     private void printManualInstallInstructions() {
@@ -406,63 +305,24 @@ public class WindowsDockerProvider extends DockerProvider {
         installNvidiaContainerToolkit();
     }
     
-    private String runWslCommandWithTimeout(String command, boolean useSudo, int timeoutSeconds) {
-        try {
-            String fullCommand = useSudo ? "sudo " + command : command;
-            ProcessBuilder pb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c", fullCommand);
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
-            
-            StringBuilder output = new StringBuilder();
-            Thread reader = new Thread(() -> {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        output.append(line).append("\n");
-                    }
-                } catch (IOException e) {
-                    log.debug("Error reading process output: {}", e.getMessage());
-                }
-            });
-            reader.start();
-            
-            boolean completed = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-            reader.join(1000);
-            
-            if (!completed) {
-                process.destroyForcibly();
-                log.warn("WSL command timed out after {} seconds", timeoutSeconds);
-            }
-            
-            return output.toString().trim();
-        } catch (IOException | InterruptedException e) {
-            log.debug("WSL command failed: {}", e.getMessage());
-            return "";
-        }
-    }
-
     private void installDockerInWsl2() throws IOException {
         log.info("Docker is not installed in WSL2 (distro: {})", wslDistro);
 
-        if (promptForAutoSetup("Docker needs to be installed in WSL (" + wslDistro + ").\n" +
+        if (consent.isGiven("Docker needs to be installed in WSL (" + wslDistro + ").\n" +
                 "This will run 'curl -fsSL https://get.docker.com | sh' as root inside WSL\n" +
                 "and add your user to the docker group.")) {
+            String wslUser = requireWslUser();
             log.info("Installing Docker in WSL2 automatically...");
 
             log.info("Running Docker install script (this may take a few minutes)...");
             String installResult = runWslCommandAsRoot("curl -fsSL https://get.docker.com | sh 2>&1", 600);
             log.debug("Docker install result: {}", installResult);
 
-            String wslUser = runWslCommand("whoami", false, 5);
-            if (!wslUser.isEmpty()) {
-                log.info("Adding user '{}' to docker group...", wslUser);
-                String groupResult = runWslCommandAsRoot("usermod -aG docker " + wslUser, 10);
-                log.debug("usermod result: {}", groupResult);
-            }
+            log.info("Adding user '{}' to docker group...", wslUser);
+            String groupResult = runWslCommandAsRoot("usermod -aG docker " + wslUser, 10);
+            log.debug("usermod result: {}", groupResult);
 
-            ProcessBuilder verifyPb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c", "command -v dockerd");
-            verifyPb.redirectErrorStream(true);
-            Process verifyProcess = verifyPb.start();
+            Process verifyProcess = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", "command -v dockerd");
             byte[] verifyOutput = readAllBytes(verifyProcess.getInputStream());
             try {
                 verifyProcess.waitFor(5, TimeUnit.SECONDS);
@@ -483,19 +343,11 @@ public class WindowsDockerProvider extends DockerProvider {
             return;
         }
 
-        log.info("");
-        log.info("Please install Docker manually in WSL by running these commands:");
-        log.info("  wsl -d {}", wslDistro);
-        log.info("  curl -fsSL https://get.docker.com | sh");
-        log.info("  sudo usermod -aG docker $USER");
-        log.info("  exit");
-        log.info("");
-        log.info("Then restart WSL:");
-        log.info("  wsl --shutdown");
-        log.info("  wsl -d {}", wslDistro);
-        log.info("");
-        
-        throw new RuntimeException("Docker is not installed in WSL2. Please install it manually (see instructions above).");
+        log.error("Docker is not installed in WSL2. Install it with:");
+        printDockerManualInstallInstructions();
+        throw new RuntimeException(SetupConsent.refusal("Docker is not installed in WSL (" + wslDistro + ").",
+                "in 'wsl -d " + wslDistro + "' run 'curl -fsSL https://get.docker.com | sh' and 'sudo usermod -aG docker $USER'"
+                        + ", then 'wsl --shutdown' in Windows."));
     }
 
     private void printDockerManualInstallInstructions() {
@@ -552,35 +404,33 @@ public class WindowsDockerProvider extends DockerProvider {
     public void start() throws IOException, InterruptedException {
         log.info("Starting Docker (instance: {})...", instanceId);
         
-        boolean isAdmin = WindowsElevation.isAdministrator();
+        boolean isAdmin = WindowsElevation.isAdministrator(processes);
         log.debug("Administrator check result: {}", isAdmin);
 
         if (isAdmin) {
             log.info("Running with administrator privileges. Using native Windows Docker");
-            WindowsFeatures.ensureEnabled(WindowsFeatures.CONTAINERS);
+            WindowsFeatures.ensureEnabled(WindowsFeatures.CONTAINERS, null, processes, consent);
             startNativeDocker();
         } else {
             log.info("Not running as administrator. Checking for WSL2...");
-            boolean wslAvailable = isWsl2Available();
-            log.debug("WSL2 availability check result: {}", wslAvailable);
-            
-            if (wslAvailable) {
+            if (selectWsl2()) {
                 log.info("WSL2 is available. Using Docker in WSL2 with distro: {}", wslDistro);
-                usingWsl2 = true;
                 startWsl2Docker();
             } else {
                 log.error("Docker requires either administrator privileges or a usable WSL2 Linux distribution.");
                 log.error("No usable WSL2 Linux distribution was found (WSL is missing, or only Docker Desktop's internal distros exist).");
 
-                if ("false".equals(System.getProperty("docker.auto.setup"))) {
+                if (!consent.isGiven("Docker needs a Linux distribution in WSL2.\n" +
+                        "This runs 'wsl --install -d Ubuntu' as administrator; Windows asks for your permission too.")) {
                     log.error("To fix this, install a Linux distribution:");
                     printWslInstallManualInstructions();
-                    throw new RuntimeException("Cannot start Docker: no admin privileges and no usable WSL2 Linux distro. " +
-                            "Install Ubuntu with 'wsl --install -d Ubuntu' (requires admin once).");
+                    throw new RuntimeException(SetupConsent.refusal(
+                            "Cannot start Docker: no administrator privileges and no usable WSL2 Linux distribution.",
+                            "run 'wsl --install -d Ubuntu' in a PowerShell opened as administrator."));
                 }
 
                 log.info("Installing Ubuntu in WSL. Opening the Windows elevation prompt...");
-                int exitCode = WindowsElevation.runElevated("wsl --install -d Ubuntu");
+                int exitCode = WindowsElevation.runElevated("wsl --install -d Ubuntu", processes);
 
                 if (exitCode == 0) {
                     log.info("Ubuntu WSL installation started successfully.");
@@ -595,6 +445,24 @@ public class WindowsDockerProvider extends DockerProvider {
                 }
             }
         }
+    }
+
+    /**
+     * The name ends up in commands run as root and in a sudo rule, and {@code wsl} mixes its own
+     * warnings into the output, so anything but a plain user name is refused.
+     */
+    private String requireWslUser() throws IOException {
+        String user = runWslCommand("whoami", false, 5);
+        if (!LINUX_USER_NAME.matcher(user).matches()) {
+            throw new IOException("Could not determine the WSL user name. 'wsl -d " + wslDistro + " -e whoami' answered: " + user);
+        }
+        return user;
+    }
+
+    boolean selectWsl2() {
+        usingWsl2 = isWsl2Available();
+        log.debug("WSL2 availability check result: {}", usingWsl2);
+        return usingWsl2;
     }
 
     private void printWslInstallManualInstructions() {
@@ -673,13 +541,10 @@ public class WindowsDockerProvider extends DockerProvider {
         log.info("Starting Docker daemon in WSL2 (instance: {}, distro: {})...", instanceId, wslDistro);
         
         if (!checkPasswordlessSudo()) {
-            if (promptForAutoSetup("Starting dockerd requires passwordless sudo for /usr/bin/dockerd.\n" +
+            if (consent.isGiven("Starting dockerd requires passwordless sudo for /usr/bin/dockerd.\n" +
                     "This will add a sudoers rule to allow running dockerd without a password in WSL (" + wslDistro + ").")) {
                 log.info("Configuring passwordless sudo for dockerd in WSL ({})...", wslDistro);
-                String wslUser = runWslCommand("whoami", false, 5);
-                if (wslUser.isEmpty()) {
-                    throw new IOException("Could not determine WSL username.");
-                }
+                String wslUser = requireWslUser();
                 String sudoersCmd = String.format(
                         "echo '%s ALL=(ALL) NOPASSWD: /usr/bin/dockerd' > /etc/sudoers.d/dockerd && chmod 440 /etc/sudoers.d/dockerd",
                         wslUser);
@@ -695,8 +560,8 @@ public class WindowsDockerProvider extends DockerProvider {
             } else {
                 log.error("Starting dockerd requires root privileges.");
                 printDockerdSudoManualInstructions();
-                throw new RuntimeException("Cannot start Docker in WSL2: dockerd requires root. " +
-                        "Run the setup commands above in WSL (wsl -d " + wslDistro + ").");
+                throw new RuntimeException(SetupConsent.refusal("Cannot start Docker in WSL2: dockerd requires root.",
+                        "in 'wsl -d " + wslDistro + "' run " + DOCKERD_SUDO_RULE_COMMAND));
             }
         }
         
@@ -715,25 +580,22 @@ public class WindowsDockerProvider extends DockerProvider {
         log.debug("Starting dockerd directly...");
         
         String dockerdCmd = String.format(
-                "sudo dockerd -H %s --data-root %s --exec-root %s --pidfile %s%s",
+                "sudo -n dockerd -H %s --data-root %s --exec-root %s --pidfile %s%s",
                 wslSocketPath, wslDataDir, wslExecDir, wslPidFile, isolationFlags);
         
         log.debug("Docker command: {}", dockerdCmd);
         
-        String versionCheck = runWslCommand("sudo dockerd --version 2>&1", false, 10);
+        String versionCheck = runWslCommand("sudo -n dockerd --version 2>&1", false, 10);
         log.debug("dockerd version check: {}", versionCheck);
         
         runWslCommand("rm -f " + wslLogFile, false, 5);
         
         log.debug("Executing dockerd command...");
-        ProcessBuilder pb = new ProcessBuilder(
+        dockerProcess = processes.start(
                 "wsl", "-d", wslDistro, "--", "bash", "-c",
                 "echo 'Starting dockerd...' >> " + wslLogFile + " && " +
                 dockerdCmd + " >> " + wslLogFile + " 2>&1"
         );
-        pb.redirectErrorStream(true);
-        
-        dockerProcess = pb.start();
         
         Thread.sleep(8000);
         
@@ -803,7 +665,7 @@ public class WindowsDockerProvider extends DockerProvider {
         log.error("Please run this ONE-TIME setup in WSL ({}):", wslDistro);
         log.error("");
         log.error("  # Allow passwordless sudo for dockerd");
-        log.error("  echo \"$USER ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee /etc/sudoers.d/dockerd");
+        log.error("  {}", DOCKERD_SUDO_RULE_COMMAND);
         log.error("  sudo chmod 440 /etc/sudoers.d/dockerd");
         log.error("");
     }
@@ -828,7 +690,7 @@ public class WindowsDockerProvider extends DockerProvider {
                     log.debug("Docker socket /var/run/docker.sock does not exist");
                     
                     log.info("Docker daemon not running, attempting to start it...");
-                    String startResult = runWslCommand("sudo service docker start 2>&1", false, 30);
+                    String startResult = runWslCommand("sudo -n service docker start 2>&1", false, 30);
                     log.debug("Docker service start result: {}", startResult);
                     
                     Thread.sleep(3000);
@@ -852,8 +714,13 @@ public class WindowsDockerProvider extends DockerProvider {
                 
                 String socatPath = runWslCommand("command -v socat 2>/dev/null || echo ''", false, 5).trim();
                 if (socatPath.isEmpty()) {
+                    if (!consent.isGiven("Reaching the Docker daemon that already runs in WSL (" + wslDistro + ") needs socat.\n" +
+                            "This installs the socat package as root inside WSL. Without it a separate daemon is started.")) {
+                        log.info("socat is not installed, will use isolated daemon");
+                        return false;
+                    }
                     log.info("Installing socat for TCP forwarding...");
-                    runWslCommand("sudo apt-get update -qq && sudo apt-get install -y -qq socat 2>&1", false, 120);
+                    runWslCommandAsRoot("apt-get update -qq && apt-get install -y -qq socat 2>&1", 120);
                     socatPath = runWslCommand("command -v socat 2>/dev/null || echo ''", false, 5).trim();
                     if (socatPath.isEmpty()) {
                         log.info("Failed to install socat, will use isolated daemon");
@@ -863,13 +730,13 @@ public class WindowsDockerProvider extends DockerProvider {
                 
                 dockerPort = 2375;
                 
-                runWslCommand("sudo pkill -9 -f 'socat.*:" + dockerPort + "' 2>/dev/null; sleep 1", false, 10);
+                runWslCommand("sudo -n pkill -9 -f 'socat.*:" + dockerPort + "' 2>/dev/null; sleep 1", false, 10);
                 
                 String socketPerms = runWslCommand("ls -la /var/run/docker.sock 2>&1", false, 5);
                 log.info("Docker socket: {}", socketPerms.trim());
                 
                 String socatCmd = String.format(
-                    "sudo nohup socat TCP-LISTEN:%d,bind=0.0.0.0,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock </dev/null >/tmp/socat-%d.log 2>&1 &",
+                    "sudo -n nohup socat TCP-LISTEN:%d,bind=0.0.0.0,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock </dev/null >/tmp/socat-%d.log 2>&1 &",
                     dockerPort, dockerPort);
                 runWslCommand(socatCmd, false, 5);
                 
@@ -954,10 +821,8 @@ public class WindowsDockerProvider extends DockerProvider {
      */
     private boolean checkPasswordlessSudo() {
         try {
-            ProcessBuilder pb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c",
+            Process process = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c",
                     "sudo -n dockerd --version >/dev/null 2>&1 && echo yes || echo no");
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
             byte[] output = readAllBytes(process.getInputStream());
             boolean completed = process.waitFor(5, TimeUnit.SECONDS);
             
@@ -979,9 +844,7 @@ public class WindowsDockerProvider extends DockerProvider {
     private String runWslCommand(String command, boolean useSudo, int timeoutSeconds) {
         try {
             String fullCommand = useSudo ? "sudo " + command : command;
-            ProcessBuilder pb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c", fullCommand);
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", fullCommand);
             byte[] output = readAllBytes(process.getInputStream());
             process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             return new String(output).trim();
@@ -995,9 +858,7 @@ public class WindowsDockerProvider extends DockerProvider {
     
     private boolean isWsl2Available() {
         try {
-            ProcessBuilder pb = new ProcessBuilder("wsl", "-l", "-v");
-            pb.redirectErrorStream(true);
-            Process process = pb.start();
+            Process process = processes.start("wsl", "-l", "-v");
             
             byte[] outputBytes = readAllBytes(process.getInputStream());
             String output = new String(outputBytes, java.nio.charset.StandardCharsets.UTF_16LE);
@@ -1045,9 +906,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 wslDistro = usableDistro;
                 log.info("Using WSL2 distro: {}", wslDistro);
                 
-                ProcessBuilder testPb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c", "echo test");
-                testPb.redirectErrorStream(true);
-                Process testProcess = testPb.start();
+                Process testProcess = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", "echo test");
                 readAllBytes(testProcess.getInputStream());
                 int testExitCode = testProcess.waitFor();
                 
@@ -1106,9 +965,8 @@ public class WindowsDockerProvider extends DockerProvider {
         
         if (usingExistingDaemon && usingWsl2 && wslDistro != null) {
             try {
-                ProcessBuilder pb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c",
-                        "sudo -n pkill -f 'socat.*:" + dockerPort + "' 2>/dev/null || true");
-                pb.start().waitFor(5, TimeUnit.SECONDS);
+                processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c",
+                        "sudo -n pkill -f 'socat.*:" + dockerPort + "' 2>/dev/null || true").waitFor(5, TimeUnit.SECONDS);
                 log.info("Stopped socat TCP forwarder");
             } catch (IOException | InterruptedException e) {
                 log.debug("Failed to stop socat: {}", e.getMessage());
@@ -1118,15 +976,7 @@ public class WindowsDockerProvider extends DockerProvider {
         
         if (dockerProcess != null) {
             if (usingWsl2 && wslDistro != null) {
-                try {
-                    String wslBase = getWslBaseDirectory();
-                    ProcessBuilder pb = new ProcessBuilder("wsl", "-d", wslDistro, "-e", "bash", "-c",
-                            "sudo -n pkill -f 'dockerd.*" + dockerPort + "' 2>/dev/null ; " +
-                            "rm -rf ~/" + wslBase + "/instances/" + instanceId);
-                    pb.start().waitFor(5, TimeUnit.SECONDS);
-                } catch (IOException | InterruptedException e) {
-                    log.warn("Failed to stop WSL2 Docker daemon: {}", e.getMessage());
-                }
+                stopWslDaemon();
             }
             
             dockerProcess.destroy();
@@ -1138,6 +988,16 @@ public class WindowsDockerProvider extends DockerProvider {
         }
         
         cleanupInstanceDirectory();
+    }
+
+    void stopWslDaemon() {
+        try {
+            runWslCommandAsRoot("pkill -f 'dockerd.*" + dockerPort + "'", 5);
+            processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c",
+                    "rm -rf ~/" + getWslBaseDirectory() + "/instances/" + instanceId).waitFor(5, TimeUnit.SECONDS);
+        } catch (IOException | InterruptedException e) {
+            log.warn("Failed to stop WSL2 Docker daemon: {}", e.getMessage());
+        }
     }
 
     private void cleanupInstanceDirectory() {

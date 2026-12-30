@@ -8,13 +8,13 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Checks and enables Windows optional features (Hyper-V, Containers, ...)
- * reproducibly: an elevated process enables the feature directly, a
- * non-elevated one opens the Windows elevation dialog, and if that is
- * declined or unavailable the exact one-time command an operator must run
- * in an elevated shell is printed and thrown.
+ * reproducibly, once the user consented: an elevated process enables the
+ * feature directly, a non-elevated one opens the Windows elevation dialog.
+ * Without consent, or when the dialog is declined or unavailable, the exact
+ * one-time command an operator must run in an elevated shell is printed and thrown.
  *
- * <p>Set {@code -Ddocker.auto.setup=false} to suppress the elevation dialog
- * and always fail with the manual command instead.</p>
+ * <p>{@code -Ddocker.auto.setup=true} is consent and {@code false} is refusal. When it
+ * is unset the user is asked on the console, and without a console nothing is changed.</p>
  *
  * @author Finn Birich
  */
@@ -44,8 +44,12 @@ public final class WindowsFeatures {
      * {@link #isServiceInstalled} with a witness service for a non-elevated probe.
      */
     public static boolean isEnabled(String featureName) {
+        return isEnabled(featureName, ProcessStarter.SYSTEM);
+    }
+
+    private static boolean isEnabled(String featureName, ProcessStarter processes) {
         try {
-            ProcessRunner.Result result = ProcessRunner.run(QUERY_TIMEOUT_MILLIS,
+            ProcessRunner.Result result = ProcessRunner.run(processes, QUERY_TIMEOUT_MILLIS,
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", queryStateScript(featureName));
             return !result.timedOut && result.exitCode == 0 && parseFeatureState(result.output);
         } catch (IOException e) {
@@ -60,8 +64,12 @@ public final class WindowsFeatures {
      * {@link #HYPER_V_WITNESS_SERVICE} for {@link #HYPER_V}).
      */
     public static boolean isServiceInstalled(String serviceName) {
+        return isServiceInstalled(serviceName, ProcessStarter.SYSTEM);
+    }
+
+    private static boolean isServiceInstalled(String serviceName, ProcessStarter processes) {
         try {
-            ProcessRunner.Result result = ProcessRunner.run(TimeUnit.SECONDS.toMillis(10),
+            ProcessRunner.Result result = ProcessRunner.run(processes, TimeUnit.SECONDS.toMillis(10),
                     "sc.exe", "query", serviceName);
             return !result.timedOut && result.exitCode == 0;
         } catch (IOException e) {
@@ -80,9 +88,9 @@ public final class WindowsFeatures {
     }
 
     /**
-     * Ensures a Windows optional feature is enabled. Elevated processes enable it
-     * directly; non-elevated ones open the Windows elevation dialog. A declined or
-     * unavailable dialog fails with the exact command to run in an elevated shell.
+     * Ensures a Windows optional feature is enabled. With consent, elevated processes
+     * enable it directly and non-elevated ones open the Windows elevation dialog. Missing
+     * consent or a declined dialog fails with the exact command to run in an elevated shell.
      * Throws a RuntimeException with a clear message when the feature was enabled
      * but Windows requires a reboot before it becomes usable.
      *
@@ -92,26 +100,37 @@ public final class WindowsFeatures {
      *                       may be null
      */
     public static void ensureEnabled(String featureName, String witnessService) throws IOException {
-        if (WindowsElevation.isAdministrator()) {
-            if (isEnabled(featureName)) {
+        ensureEnabled(featureName, witnessService, ProcessStarter.SYSTEM, new SetupConsent());
+    }
+
+    static void ensureEnabled(String featureName, String witnessService, ProcessStarter processes,
+                              SetupConsent consent) throws IOException {
+        if (WindowsElevation.isAdministrator(processes)) {
+            if (isEnabled(featureName, processes)) {
                 log.debug("Windows feature {} is already enabled", featureName);
                 return;
             }
+            requireConsent(featureName, consent);
             log.info("Enabling Windows feature {}...", featureName);
-            ProcessRunner.Result result = ProcessRunner.run(ENABLE_TIMEOUT_MILLIS,
+            ProcessRunner.Result result = ProcessRunner.run(processes, ENABLE_TIMEOUT_MILLIS,
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", enableScript(featureName));
             handleEnableExit(featureName, result.timedOut ? Integer.MIN_VALUE : result.exitCode);
         } else {
-            if (witnessService != null && isServiceInstalled(witnessService)) {
+            if (witnessService != null && isServiceInstalled(witnessService, processes)) {
                 log.debug("Windows feature {} is already enabled (service {} present)", featureName, witnessService);
                 return;
             }
-            if ("false".equals(System.getProperty("docker.auto.setup"))) {
-                failWithManualInstructions(featureName,
-                        "automatic setup is disabled (docker.auto.setup=false)");
-            }
+            requireConsent(featureName, consent);
             log.info("Windows feature {} requires elevation. Opening the Windows elevation prompt...", featureName);
-            handleEnableExit(featureName, WindowsElevation.runElevated(enableScript(featureName)));
+            handleEnableExit(featureName, WindowsElevation.runElevated(enableScript(featureName), processes));
+        }
+    }
+
+    private static void requireConsent(String featureName, SetupConsent consent) {
+        if (!consent.isGiven("The Windows feature '" + featureName + "' needs to be enabled.\n"
+                + "This runs '" + manualEnableCommand(featureName) + "' as administrator.")) {
+            throw new RuntimeException(SetupConsent.refusal("Windows feature '" + featureName + "' is not enabled.",
+                    "run in a PowerShell opened as administrator: " + manualEnableCommand(featureName)));
         }
     }
 

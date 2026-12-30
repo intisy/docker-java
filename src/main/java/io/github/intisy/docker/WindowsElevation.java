@@ -34,8 +34,12 @@ public final class WindowsElevation {
      * Probes with {@code net session}, which succeeds only in an elevated context.
      */
     public static boolean isAdministrator() {
+        return isAdministrator(ProcessStarter.SYSTEM);
+    }
+
+    static boolean isAdministrator(ProcessStarter processes) {
         try {
-            ProcessRunner.Result result = ProcessRunner.run(ADMIN_CHECK_TIMEOUT_MILLIS, "net", "session");
+            ProcessRunner.Result result = ProcessRunner.run(processes, ADMIN_CHECK_TIMEOUT_MILLIS, "net", "session");
             log.debug("Admin check (net session) exit code: {}", result.exitCode);
             return !result.timedOut && result.exitCode == 0;
         } catch (IOException e) {
@@ -57,9 +61,13 @@ public final class WindowsElevation {
      *         code from the launcher, {@link #EXIT_LAUNCH_FAILED} if nothing could be started
      */
     public static int runElevated(String powershellScript) {
+        return runElevated(powershellScript, ProcessStarter.SYSTEM);
+    }
+
+    static int runElevated(String powershellScript, ProcessStarter processes) {
         String launcher = launcherCommand(toEncodedCommand(powershellScript));
         try {
-            ProcessRunner.Result result = ProcessRunner.run(ELEVATED_RUN_TIMEOUT_MILLIS,
+            ProcessRunner.Result result = ProcessRunner.run(processes, ELEVATED_RUN_TIMEOUT_MILLIS,
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", launcher);
             if (!result.output.trim().isEmpty()) {
                 log.debug("Elevated command output: {}", result.output.trim());
