@@ -31,10 +31,7 @@ jobs:
           - { name: 11 socket active, script: case11.ps1 }
           - { name: 12 two distributions, script: case12.ps1 }
           - { name: 13 notices, script: case13.ps1 }
-          - { name: old code case 8, script: old.ps1 -case case8 }
-          - { name: old code case 9, script: old.ps1 -case case9 }
-          - { name: old code case 10, script: old.ps1 -case case10 }
-          - { name: old code case 11, script: old.ps1 -case case11 }
+          - { name: 14 notices of wsl.exe, script: case14.ps1 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
