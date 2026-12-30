@@ -523,6 +523,25 @@ public class WindowsSetupConsentTest {
         assertEquals(Collections.emptyList(), system.commandsContaining("sudo"));
     }
 
+    @Test
+    @DisplayName("the distributions are read also when WSL_UTF8 changes the encoding of the list")
+    void listInUtf8IsRead() {
+        FakeSystem system = FakeSystem.windowsUserWithUbuntu()
+                .answer("wsl -l -v", 0, "  NAME STATE VERSION\n* Ubuntu Running 2\n");
+
+        assertTrue(new TestProvider(system, NOBODY_ANSWERS).selectWsl2());
+        assertEquals(1, system.commandsContaining("wsl -d Ubuntu -e bash -c echo test").size());
+    }
+
+    @Test
+    @DisplayName("a WSL1 distribution with a 2 in its name is not taken for WSL2")
+    void wsl1IsNotUsed() {
+        FakeSystem system = FakeSystem.windowsUserWithUbuntu()
+                .answer("wsl -l -v", 0, "  NAME STATE VERSION\n* Ubuntu-22.04 Running 1\n");
+
+        assertFalse(new TestProvider(system, NOBODY_ANSWERS).selectWsl2());
+    }
+
     private static WindowsDockerProvider inWsl(FakeSystem system, SetupConsent consent) {
         WindowsDockerProvider provider = new TestProvider(system, consent);
         assertTrue(provider.selectWsl2());

@@ -8,6 +8,7 @@ import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -902,12 +903,20 @@ public class WindowsDockerProvider extends DockerProvider {
 
     private String wslDistro = null;
     
+    /**
+     * @implNote {@code wsl -l} writes UTF-16 unless the environment variable WSL_UTF8 is 1.
+     */
+    private static String decodeWslList(byte[] output) {
+        boolean isUtf16 = new String(output, StandardCharsets.ISO_8859_1).indexOf('\0') >= 0;
+        return new String(output, isUtf16 ? StandardCharsets.UTF_16LE : StandardCharsets.UTF_8);
+    }
+
     private boolean isWsl2Available() {
         try {
             Process process = processes.start("wsl", "-l", "-v");
             
             byte[] outputBytes = readAllBytes(process.getInputStream());
-            String output = new String(outputBytes, java.nio.charset.StandardCharsets.UTF_16LE);
+            String output = decodeWslList(outputBytes);
             
             int exitCode = process.waitFor();
             log.debug("WSL -l -v exit code: {}, output: {}", exitCode, output.trim());
@@ -927,7 +936,7 @@ public class WindowsDockerProvider extends DockerProvider {
                     continue;
                 }
                 
-                if (!line.contains("2")) {
+                if (!line.endsWith(" 2")) {
                     continue;
                 }
                 
