@@ -76,14 +76,17 @@ your program. Up to 1.3.0 the daemon kept running after a program that did not c
 - `stop()` ends them, and so does a normal end of the program that forgot to call it. The directory of the library's own
   daemon below `~/.docker-java/instances` in WSL is removed too, with its images, containers and volumes. It stays, with
   a warning, while something is mounted in it: a volume that binds a folder of yours stays mounted when the daemon ended
-  before its containers.
+  before its containers. Where WSL runs a containerd of its own (`/run/containerd/containerd.sock`), as the Docker package
+  sets it up, the images are not in that directory but in `/var/lib/containerd`, shared with the Docker installed there,
+  and stay there.
 - If the program crashes or is killed, its connection into WSL closes, and WSL ends them within seconds. That directory
   then stays.
 - If only the daemon dies, `start()` starts it again with the same images, containers and volumes.
 - The Docker service that was already installed in WSL keeps running in every case.
 
 **Before you delete such a directory yourself, run `wsl --shutdown`.** It ends every mount; deleting the directory while a
-folder of yours is mounted in it deletes your files. Most of it belongs to root, so then run
+folder of yours is mounted in it deletes your files. It also stops every other WSL distribution, Docker Desktop included,
+so save your work there first. Most of the directory belongs to root, so then run
 `sudo rm -rf ~/.docker-java/instances/<id>` inside WSL.
 
 The library's own daemon takes a free port from 2376 to 3374, another one when a different program was faster, so ask
