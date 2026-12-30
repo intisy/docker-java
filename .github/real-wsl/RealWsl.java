@@ -1,6 +1,7 @@
 import io.github.intisy.docker.DockerClient;
 import io.github.intisy.docker.DockerProvider;
 
+import java.io.File;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -48,6 +49,17 @@ public class RealWsl {
             provider.getClient().startContainer(id).exec();
             System.out.println("PROBE stops with a running container");
         }
+        if (mode.equals("stop-on-go")) {
+            System.out.println("PROBE ready");
+            waitForGo(1);
+            provider.stop();
+            System.out.println("PROBE stopped");
+            return;
+        }
+        if (mode.equals("restart-on-go")) {
+            restartOnGo(provider);
+            return;
+        }
         if (mode.equals("hold")) {
             System.out.println("PROBE ready");
             Thread.sleep(600000);
@@ -65,6 +77,29 @@ public class RealWsl {
         System.out.println("PROBE after stop:");
         listListeners();
         System.out.println("PROBE done");
+    }
+
+    private static void restartOnGo(DockerProvider provider) throws Exception {
+        System.out.println("PROBE ready");
+        for (int step = 1; step <= 3; step++) {
+            waitForGo(step);
+            try {
+                provider.start();
+                System.out.println("PROBE start " + step + " ready at " + provider.getDockerHost() + " version "
+                        + provider.getClient().version().exec().getVersion());
+            } catch (Exception e) {
+                System.out.println("PROBE start " + step + " failed: " + e.getMessage());
+            }
+        }
+        waitForGo(4);
+        provider.stop();
+        System.out.println("PROBE stopped");
+    }
+
+    private static void waitForGo(int step) throws Exception {
+        while (!new File(System.getProperty("go") + step).exists()) {
+            Thread.sleep(200);
+        }
     }
 
     private static void useDocker(DockerClient client) throws Exception {

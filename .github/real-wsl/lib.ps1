@@ -138,6 +138,10 @@ function Service-State([string]$unit) { "$(Root "systemctl is-active $unit")".Tr
 
 function Allow-Dockerd { RootScript "echo 'alice ALL=(ALL) NOPASSWD: /usr/bin/dockerd' > /etc/sudoers.d/dockerd; chmod 440 /etc/sudoers.d/dockerd" }
 
+function Go([int]$step) { New-Item -ItemType File "$work\go$step" | Out-Null }
+function Own-Port { [regex]::Match($out, 'PROBE host tcp://localhost:(\d+)').Groups[1].Value }
+function Own-Folder { "$(Root 'ls -d /home/alice/.docker-java/instances/* 2>/dev/null')".Trim() }
+
 function Block-Port2375 {
     $global:blocker = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 2375); $global:blocker.Start()
     'another Windows program now holds port 2375'
