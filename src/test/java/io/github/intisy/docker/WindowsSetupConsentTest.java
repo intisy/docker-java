@@ -55,6 +55,7 @@ public class WindowsSetupConsentTest {
     private static final class TestProvider extends WindowsDockerProvider {
         private boolean portTaken;
         private boolean daemonAnswers = true;
+        private final List<String> triedHosts = new ArrayList<>();
 
         TestProvider(FakeSystem system, SetupConsent consent) {
             super(system, consent);
@@ -66,7 +67,13 @@ public class WindowsSetupConsentTest {
 
         @Override
         boolean isPortOpen(String host, int port) {
+            triedHosts.add(host);
             return portTaken;
+        }
+
+        @Override
+        long daemonTimeoutMillis() {
+            return 50;
         }
 
         @Override
@@ -319,6 +326,57 @@ public class WindowsSetupConsentTest {
         for (String command : system.commandsContaining("mine")) {
             assertFalse(command.replace("it'\\''s; mine", "").contains("mine"), command);
         }
+    }
+
+    private static FakeSystem ownDaemonStarts() {
+        return FakeSystem.windowsUserWithUbuntu()
+                .answer("sudo -n dockerd --version", 0, "yes")
+                .answer("echo $HOME", 0, "/home/alice")
+                .answer("hostname -I", 0, "172.20.0.2")
+                .keepsRunning("sudo -n dockerd -H");
+    }
+
+    @Test
+    @DisplayName("the library's own daemon in WSL listens on the loopback address only")
+    void ownDaemonListensOnLoopback() throws Exception {
+        FakeSystem system = ownDaemonStarts();
+        TestProvider provider = new TestProvider(system, NOBODY_ANSWERS);
+        provider.portTaken = true;
+
+        provider.start();
+
+        String port = provider.getDockerHost().replaceAll(".*:", "");
+        assertEquals("tcp://localhost:" + port, provider.getDockerHost());
+        assertEquals(1, system.commandsContaining("sudo -n dockerd -H tcp://127.0.0.1:" + port + " ").size());
+        assertEquals(Collections.emptyList(), system.commandsContaining("0.0.0.0"));
+        provider.stop();
+    }
+
+    @Test
+    @DisplayName("a daemon Windows cannot reach is ended, and the error names localhostForwarding")
+    void unreachableOwnDaemonNamesTheSetting() {
+        FakeSystem system = ownDaemonStarts().answer("ss -tlnp", 0, "LISTEN 0 4096 127.0.0.1");
+        TestProvider provider = new TestProvider(system, NOBODY_ANSWERS);
+
+        RuntimeException failure = assertThrows(RuntimeException.class, provider::start);
+
+        assertTrue(failure.getMessage().contains("localhostForwarding=true"), failure.getMessage());
+        assertTrue(failure.getMessage().contains(".wslconfig"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("wsl --shutdown"), failure.getMessage());
+        assertEquals(Collections.singleton("localhost"), new java.util.HashSet<>(provider.triedHosts));
+        assertEquals(1, system.commandsContaining("sudo -n dockerd -H").size());
+        assertEquals(1, system.rootCommands().size());
+        assertTrue(system.rootCommands().get(0).contains("pkill -f 'dockerd"), system.rootCommands().get(0));
+    }
+
+    @Test
+    @DisplayName("a daemon that never listened is not blamed on localhostForwarding")
+    void silentOwnDaemonDoesNotNameTheSetting() {
+        FakeSystem system = ownDaemonStarts().answer("ss -tlnp", 0, "port not found");
+
+        RuntimeException failure = startFails(system, NOBODY_ANSWERS);
+
+        assertFalse(failure.getMessage().contains("localhostForwarding"), failure.getMessage());
     }
 
     @Test

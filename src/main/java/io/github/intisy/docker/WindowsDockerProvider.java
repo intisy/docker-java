@@ -482,6 +482,10 @@ public class WindowsDockerProvider extends DockerProvider {
         Thread.sleep(milliseconds);
     }
 
+    long daemonTimeoutMillis() {
+        return TimeUnit.SECONDS.toMillis(60);
+    }
+
     boolean isPortOpen(String host, int port) {
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(host, port), 1000);
@@ -536,7 +540,7 @@ public class WindowsDockerProvider extends DockerProvider {
         }
         
         dockerPort = 2375 + Math.abs(instanceId.hashCode() % 1000);
-        wslSocketPath = "tcp://0.0.0.0:" + dockerPort;
+        wslSocketPath = "tcp://127.0.0.1:" + dockerPort;
         String wslLogFile = "/tmp/docker-java-" + instanceId + ".log";
         
         String wslHome = runWslCommand("echo $HOME", false, 5);
@@ -567,8 +571,8 @@ public class WindowsDockerProvider extends DockerProvider {
         if (!checkPasswordlessSudo()) {
             if (!consent.isGiven("Starting a Docker daemon in WSL (" + wslDistro + ") needs a sudo rule.\n" +
                     "This adds the rule " + DOCKERD_SUDO_RULE_FILE + ", with which your WSL user runs dockerd as root without\n" +
-                    "a password. That amounts to root for this user. The daemon then listens on a TCP port of WSL\n" +
-                    "without a password.")) {
+                    "a password. That amounts to root for this user. The daemon then listens on a TCP port of\n" +
+                    "127.0.0.1 without a password, so every program and user on this computer can control it.")) {
                 log.error("Starting dockerd requires root privileges.");
                 printDockerdSudoManualInstructions();
                 throw new RuntimeException(SetupConsent.refusal("Cannot start Docker in WSL2: dockerd requires root.",
@@ -645,9 +649,6 @@ public class WindowsDockerProvider extends DockerProvider {
                 log.error("Docker daemon log is empty.");
             }
             
-            String netstatCheck = runWslCommand("ss -tlnp 2>/dev/null | grep " + dockerPort + " || echo 'port not listening in WSL'", false, 5);
-            log.error("Port {} status inside WSL: {}", dockerPort, netstatCheck.trim());
-            
             String dockerdPs = runWslCommand("ps aux | grep dockerd | grep -v grep || echo 'no dockerd process'", false, 5);
             log.error("dockerd processes in WSL:\n{}", dockerdPs);
             
@@ -661,16 +662,21 @@ public class WindowsDockerProvider extends DockerProvider {
                 log.error("Stop it with: wsl -d {} -- sudo systemctl stop docker", wslDistro);
             }
             
-            if (dockerProcess != null && dockerProcess.isAlive()) {
-                log.error("WSL process is still running but port not accessible from Windows");
-                log.error("This might be a WSL2 networking issue. Try: wsl --shutdown");
-                dockerProcess.destroyForcibly();
+            stopWslDaemon();
+            dockerProcess.destroyForcibly();
+            if (portCheck.contains("LISTEN")) {
+                throw new RuntimeException(unreachableFromWindows());
             }
-            
-            throw new RuntimeException("Docker daemon in WSL2 failed to start or port not accessible. See logs above for details.");
+            throw new RuntimeException("Docker daemon in WSL2 failed to start. See logs above for details.");
         }
         
         log.info("Docker daemon started in WSL2 (instance: {}, port: {})", instanceId, dockerPort);
+    }
+
+    private String unreachableFromWindows() {
+        return "The Docker daemon in WSL2 runs on 127.0.0.1:" + dockerPort + ", but Windows does not reach it on localhost."
+                + " This happens when localhostForwarding is off. Set localhostForwarding=true below [wsl2] in "
+                + "%UserProfile%\\.wslconfig, then run 'wsl --shutdown' and start your program again.";
     }
 
     private void addDockerdSudoRule() throws IOException {
@@ -731,7 +737,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 if ((serviceRuns || startDockerService()) && (socatInstalled || installSocat()) && openForwarder()) {
                     useForwarder();
                     existingDaemonSetup = true;
-                    log.info("Connected to Docker daemon via TCP at {}:{}", wslIpAddress, dockerPort);
+                    log.info("Connected to Docker daemon via TCP at localhost:{}", dockerPort);
                     return true;
                 }
                 return false;
@@ -755,7 +761,6 @@ public class WindowsDockerProvider extends DockerProvider {
 
     private void useForwarder() {
         dockerPort = FORWARDED_PORT;
-        wslIpAddress = "localhost";
     }
 
     private boolean isDockerSocketPresent() {
@@ -784,8 +789,8 @@ public class WindowsDockerProvider extends DockerProvider {
     /**
      * @implNote The loopback address is enough: WSL2 forwards ports bound to localhost to Windows
      * ({@code localhostForwarding}, on by default in NAT mode) and shares 127.0.0.1 in mirrored mode.
-     * See https://learn.microsoft.com/windows/wsl/wsl-config. Where a user switched that off, the
-     * connection test fails and an isolated daemon is used.
+     * See https://learn.microsoft.com/windows/wsl/wsl-config. Where a user switched that off,
+     * neither this nor the library's own daemon is reachable, and the error of the latter says so.
      */
     private boolean openForwarder() throws InterruptedException {
         closeForwarder();
@@ -965,13 +970,11 @@ public class WindowsDockerProvider extends DockerProvider {
         }
     }
 
-    private String wslIpAddress;
     
     @Override
     public String getDockerHost() {
         if (usingWsl2) {
-            String host = wslIpAddress != null ? wslIpAddress : "localhost";
-            return "tcp://" + host + ":" + dockerPort;
+            return "tcp://localhost:" + dockerPort;
         } else {
             return "npipe://" + dockerPipePath.toString().replace("\\", "/");
         }
@@ -981,9 +984,8 @@ public class WindowsDockerProvider extends DockerProvider {
     public DockerClient getClient() {
         if (this.dockerClient == null) {
             if (usingWsl2) {
-                String host = wslIpAddress != null ? wslIpAddress : "localhost";
-                this.dockerClient = DockerClient.builder()
-                        .withHost("tcp://" + host + ":" + dockerPort)
+                    this.dockerClient = DockerClient.builder()
+                        .withHost("tcp://localhost:" + dockerPort)
                         .build();
             } else {
                 this.dockerClient = DockerClient.builder()
@@ -1064,49 +1066,16 @@ public class WindowsDockerProvider extends DockerProvider {
         return false;
     }
 
-    @SuppressWarnings("BusyWait")
     private boolean waitForWslSocket() throws InterruptedException {
-        wslIpAddress = runWslCommand("hostname -I | awk '{print $1}'", false, 5).trim();
-        if (wslIpAddress.isEmpty()) {
-            wslIpAddress = "localhost";
-        }
-        log.debug("WSL2 IP address: {}", wslIpAddress);
-        
-        log.debug("Waiting for Docker daemon on {}:{}...", wslIpAddress, dockerPort);
-        long timeoutMillis = TimeUnit.SECONDS.toMillis(60);
-        long startTime = System.currentTimeMillis();
-        int attempts = 0;
-        
-        String[] hosts = wslIpAddress.equals("localhost") ?
-                new String[]{"localhost"} : 
-                new String[]{"localhost", wslIpAddress};
-        
-        while (System.currentTimeMillis() - startTime < timeoutMillis) {
-            attempts++;
-            
-            for (String host : hosts) {
-                try {
-                    java.net.Socket socket = new java.net.Socket();
-                    socket.connect(new java.net.InetSocketAddress(host, dockerPort), 1000);
-                    socket.close();
-                    wslIpAddress = host;
-                    log.debug("Docker daemon is listening on {}:{} after {} attempts", host, dockerPort, attempts);
-                    
-                    String verify = runWslCommand("ss -tlnp 2>/dev/null | grep " + dockerPort, false, 5);
-                    log.debug("Port {} listener info: {}", dockerPort, verify.trim());
-                    
-                    return true;
-                } catch (IOException e) {
-                }
+        log.debug("Waiting for Docker daemon on localhost:{}...", dockerPort);
+        long deadline = System.currentTimeMillis() + daemonTimeoutMillis();
+        while (System.currentTimeMillis() < deadline) {
+            if (isPortOpen("localhost", dockerPort)) {
+                return true;
             }
-            
-            if (attempts % 20 == 0) {
-                log.debug("Still waiting for Docker daemon... ({} seconds elapsed)", (System.currentTimeMillis() - startTime) / 1000);
-            }
-            
-            Thread.sleep(500);
+            pause(500);
         }
-        log.error("Timed out waiting for Docker daemon on port {} after {} seconds", dockerPort, (System.currentTimeMillis() - startTime) / 1000);
+        log.error("Timed out waiting for Docker daemon on port {}", dockerPort);
         return false;
     }
 }

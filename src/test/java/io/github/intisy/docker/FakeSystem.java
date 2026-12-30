@@ -33,6 +33,7 @@ final class FakeSystem implements ProcessStarter {
 
     private final Map<String, Answer> answers = new LinkedHashMap<>();
     private final Map<String, Deque<String>> turns = new LinkedHashMap<>();
+    private final List<String> longRunning = new ArrayList<>();
     private final List<String> commands = new ArrayList<>();
 
     static FakeSystem windowsUserWithUbuntu() {
@@ -58,6 +59,12 @@ final class FakeSystem implements ProcessStarter {
     /** Gives each answer once and repeats the last one. */
     FakeSystem answersInTurn(String fragment, String... outputs) {
         turns.put(fragment, new ArrayDeque<>(Arrays.asList(outputs)));
+        return this;
+    }
+
+    /** Makes the command run until it is destroyed. */
+    FakeSystem keepsRunning(String fragment) {
+        longRunning.add(fragment);
         return this;
     }
 
@@ -87,14 +94,17 @@ final class FakeSystem implements ProcessStarter {
                 .map(Map.Entry::getValue)
                 .findFirst()
                 .orElse(new Answer(0, new byte[0]));
-        return new FinishedProcess(answer);
+        return new FakeProcess(answer, longRunning.stream().anyMatch(line::contains));
     }
 
-    private static final class FinishedProcess extends Process {
+    private static final class FakeProcess extends Process {
         private final Answer answer;
 
-        FinishedProcess(Answer answer) {
+        private boolean running;
+
+        FakeProcess(Answer answer, boolean running) {
             this.answer = answer;
+            this.running = running;
         }
 
         @Override
@@ -124,6 +134,12 @@ final class FakeSystem implements ProcessStarter {
 
         @Override
         public void destroy() {
+            running = false;
+        }
+
+        @Override
+        public boolean isAlive() {
+            return running;
         }
     }
 }
