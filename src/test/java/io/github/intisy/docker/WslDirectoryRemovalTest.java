@@ -45,7 +45,7 @@ public class WslDirectoryRemovalTest {
     @BeforeEach
     void setUp() throws Exception {
         assumeTrue(ON_WINDOWS ? Files.exists(GIT_BASH) : System.getProperty("os.name").equals("Linux"));
-        home = Files.createDirectory(temporary.resolve("a [b] c"));
+        home = Files.createDirectory(temporary.toRealPath().resolve("a [b] c"));
         mounts = temporary.resolve("mounts");
     }
 
