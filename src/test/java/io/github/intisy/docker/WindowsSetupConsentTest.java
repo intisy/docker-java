@@ -32,8 +32,8 @@ public class WindowsSetupConsentTest {
             + "else echo 'alice ALL=(ALL) NOPASSWD: /usr/bin/dockerd' > /etc/sudoers.d/dockerd && chmod 440 /etc/sudoers.d/dockerd; fi";
     private static final String END_FORWARDER = AS_ROOT + "pkill -9 -f 'socat.*[:]2375'";
     private static final String OPEN_FORWARDER = AS_ROOT
-            + "nohup socat TCP-LISTEN:2375,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock "
-            + "</dev/null >/tmp/socat-2375.log 2>&1 &";
+            + "exec socat TCP-LISTEN:2375,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock "
+            + "</dev/null >/tmp/socat-2375.log 2>&1";
     private static final String START_SERVICE = AS_ROOT + "service docker start 2>&1";
     private static final String INSTALL_SOCAT = AS_ROOT + "apt-get update -qq && apt-get install -y -qq socat 2>&1";
 
@@ -96,7 +96,7 @@ public class WindowsSetupConsentTest {
         return FakeSystem.windowsUserWithUbuntu()
                 .answer("hostname -I", 0, "172.20.0.2")
                 .answer("command -v socat", 0, "/usr/bin/socat")
-                .answer("pgrep -f 'socat", 0, "42");
+                .keepsRunning("TCP-LISTEN");
     }
 
     private static RuntimeException startFails(FakeSystem system, SetupConsent consent) {
@@ -164,6 +164,46 @@ public class WindowsSetupConsentTest {
         attached = null;
 
         assertEquals(Arrays.asList(END_FORWARDER, OPEN_FORWARDER, END_FORWARDER), system.rootCommands());
+    }
+
+    @Test
+    @DisplayName("the forwarder lives in a WSL process that is held until stop, since WSL ends what a finished one leaves")
+    void forwarderIsHeldUntilStop() throws Exception {
+        FakeSystem system = dockerRunningInWsl();
+        TestProvider provider = attached = new TestProvider(system, YES);
+
+        provider.start();
+        assertEquals(Collections.singletonList(OPEN_FORWARDER), system.runningCommands());
+
+        provider.stop();
+        attached = null;
+        assertEquals(Collections.emptyList(), system.runningCommands());
+    }
+
+    @Test
+    @DisplayName("a notice of WSL itself is not read as the answer of a command")
+    void wslNoticesAreNotOutput() {
+        String notice = "wsl: Failed to translate 'C:\\Windows'\n";
+        FakeSystem system = FakeSystem.windowsUserWithUbuntu()
+                .answer("command -v dockerd", 1, notice)
+                .answer("sudo -n dockerd --version", 0, notice + "yes")
+                .answer("whoami", 0, notice + "alice");
+
+        RuntimeException failure = startFails(system, NOBODY_ANSWERS);
+
+        assertTrue(failure.getMessage().contains("Docker is not installed in WSL"), failure.getMessage());
+
+        system.answer("command -v dockerd", 0, notice + "/usr/bin/dockerd");
+
+        failure = startFails(system, NOBODY_ANSWERS);
+
+        assertTrue(failure.getMessage().contains("dockerd failed to start"), failure.getMessage());
+        assertSystemUntouchedButForDaemon(system);
+    }
+
+    private static void assertSystemUntouchedButForDaemon(FakeSystem system) {
+        assertEquals(Collections.emptyList(), system.rootCommands());
+        assertEquals(1, system.commandsContaining("sudo -n dockerd -H").size());
     }
 
     @Test
@@ -264,7 +304,8 @@ public class WindowsSetupConsentTest {
         assertSystemUntouched(system);
         assertTrue(failure.getMessage().contains("-Ddocker.allow.system.changes=true"), failure.getMessage());
         assertTrue(failure.getMessage().contains("echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\""
-                + " | sudo tee /etc/sudoers.d/docker-java-dockerd"), failure.getMessage());
+                + " | sudo tee /etc/sudoers.d/docker-java-dockerd"
+                + " && sudo chmod 440 /etc/sudoers.d/docker-java-dockerd"), failure.getMessage());
     }
 
     @Test
@@ -292,7 +333,7 @@ public class WindowsSetupConsentTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"a'; id #", "a b", "$(id)", "wsl: some warning\nalice", "alice\nroot", "", "ALL",
+    @ValueSource(strings = {"a'; id #", "a b", "$(id)", "alice\nroot", "", "ALL",
             "a.b@corp.com", "CORP\\bob", "%wheel", "#0", "-x"})
     @DisplayName("an unsafe user name reaches no root command, and the error gives the manual one")
     void unsafeUserNameWritesNoRule(String name) {

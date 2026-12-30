@@ -13,9 +13,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -52,7 +54,8 @@ public class WindowsDockerProvider extends DockerProvider {
     private static final String MANUAL_SUDO_RULE_FILE = "/etc/sudoers.d/docker-java-dockerd";
     /** Names the user by number, which sudo takes for every user name, and touches no file but its own. */
     private static final String DOCKERD_SUDO_RULE_COMMAND =
-            "echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee " + MANUAL_SUDO_RULE_FILE;
+            "echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee " + MANUAL_SUDO_RULE_FILE
+            + " && sudo chmod 440 " + MANUAL_SUDO_RULE_FILE;
     private static final String DOCKER_INSTALL_COMMANDS =
             "'curl -fsSL https://get.docker.com | sh' and 'sudo usermod -aG docker $USER'";
     private static final int FORWARDED_PORT = 2375;
@@ -123,11 +126,20 @@ public class WindowsDockerProvider extends DockerProvider {
                 log.warn("WSL root command timed out after {} seconds", timeoutSeconds);
             }
 
-            return output.toString().trim();
+            return withoutWslNotices(output.toString());
         } catch (IOException | InterruptedException e) {
             log.debug("WSL root command failed: {}", e.getMessage());
             return "";
         }
+    }
+
+    /**
+     * @implNote wsl.exe writes its own notices, such as a drive it could not mount, between the output
+     * of the command.
+     */
+    private static String withoutWslNotices(String output) {
+        return Arrays.stream(output.split("\\R")).filter(line -> !line.startsWith("wsl: "))
+                .collect(Collectors.joining("\n")).trim();
     }
 
     @Override
@@ -187,13 +199,14 @@ public class WindowsDockerProvider extends DockerProvider {
             byte[] output = readAllBytes(checkProcess.getInputStream());
             int exitCode = checkProcess.waitFor();
             
-            log.debug("dockerd check exit code: {}, output: {}", exitCode, new String(output).trim());
+            String dockerd = withoutWslNotices(new String(output));
+            log.debug("dockerd check exit code: {}, output: {}", exitCode, dockerd);
             
-            if (exitCode != 0 || new String(output).trim().isEmpty()) {
+            if (exitCode != 0 || dockerd.isEmpty()) {
                 log.info("Docker not found in WSL2. Installing...");
                 installDockerInWsl2();
             } else {
-                log.info("Docker is already installed in WSL2 at: {}", new String(output).trim());
+                log.info("Docker is already installed in WSL2 at: {}", dockerd);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -343,7 +356,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 Thread.currentThread().interrupt();
                 throw new IOException("Interrupted while verifying Docker installation", e);
             }
-            String verifyStr = new String(verifyOutput).trim();
+            String verifyStr = withoutWslNotices(new String(verifyOutput));
 
             if (verifyStr.isEmpty()) {
                 log.error("Automatic Docker installation may have failed. Please check the output above.");
@@ -534,6 +547,7 @@ public class WindowsDockerProvider extends DockerProvider {
     private boolean usingExistingDaemon = false;
     private static final Object EXISTING_DAEMON_LOCK = new Object();
     private static volatile boolean existingDaemonSetup = false;
+    private static Process forwarderProcess;
     
     private void startWsl2Docker() throws IOException, InterruptedException {
         ensureInstalled();
@@ -716,7 +730,6 @@ public class WindowsDockerProvider extends DockerProvider {
         log.error("");
         log.error("  # Allow passwordless sudo for dockerd");
         log.error("  {}", DOCKERD_SUDO_RULE_COMMAND);
-        log.error("  sudo chmod 440 {}", MANUAL_SUDO_RULE_FILE);
         log.error("");
     }
     
@@ -806,9 +819,9 @@ public class WindowsDockerProvider extends DockerProvider {
             log.info("Another program listens on port {}, will use isolated daemon", FORWARDED_PORT);
             return false;
         }
-        runWslCommandAsRoot(String.format(
-                "nohup socat TCP-LISTEN:%1$d,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock </dev/null >/tmp/socat-%1$d.log 2>&1 &",
-                FORWARDED_PORT), 5);
+        if (!startForwarder()) {
+            return false;
+        }
         pause(2000);
         if (testDockerConnection("localhost", FORWARDED_PORT)) {
             return true;
@@ -820,10 +833,30 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     /**
+     * @implNote The process is held like the one of the library's own daemon: what a finished WSL command
+     * leaves in the background is ended with it.
+     */
+    private boolean startForwarder() {
+        try {
+            forwarderProcess = processes.start("wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", String.format(
+                    "exec socat TCP-LISTEN:%1$d,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock </dev/null >/tmp/socat-%1$d.log 2>&1",
+                    FORWARDED_PORT));
+            return true;
+        } catch (IOException e) {
+            log.warn("Could not start the forwarder in WSL ({}): {}", wslDistro, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * @implNote The brackets keep the pattern from matching the command line that carries it.
      */
     private void closeForwarder() {
         runWslCommandAsRoot("pkill -9 -f 'socat.*[:]" + FORWARDED_PORT + "'", 10);
+        if (forwarderProcess != null) {
+            forwarderProcess.destroy();
+            forwarderProcess = null;
+        }
     }
     
     /**
@@ -878,7 +911,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 return false;
             }
             
-            String result = new String(output).trim();
+            String result = withoutWslNotices(new String(output));
             boolean hasPasswordlessSudo = "yes".equals(result);
             log.debug("Passwordless sudo for dockerd: {}", hasPasswordlessSudo);
             return hasPasswordlessSudo;
@@ -894,7 +927,7 @@ public class WindowsDockerProvider extends DockerProvider {
             Process process = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", fullCommand);
             byte[] output = readAllBytes(process.getInputStream());
             process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-            return new String(output).trim();
+            return withoutWslNotices(new String(output));
         } catch (IOException | InterruptedException e) {
             log.debug("WSL command failed: {}", e.getMessage());
             return "";

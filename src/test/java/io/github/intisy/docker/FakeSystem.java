@@ -35,6 +35,7 @@ final class FakeSystem implements ProcessStarter {
     private final Map<String, Deque<String>> turns = new LinkedHashMap<>();
     private final List<String> longRunning = new ArrayList<>();
     private final List<String> commands = new ArrayList<>();
+    private final Map<String, Process> started = new LinkedHashMap<>();
 
     static FakeSystem windowsUserWithUbuntu() {
         return new FakeSystem()
@@ -76,6 +77,11 @@ final class FakeSystem implements ProcessStarter {
         return commands.stream().filter(command -> command.contains(fragment)).collect(Collectors.toList());
     }
 
+    List<String> runningCommands() {
+        return started.entrySet().stream().filter(entry -> entry.getValue().isAlive())
+                .map(Map.Entry::getKey).collect(Collectors.toList());
+    }
+
     List<String> rootCommands() {
         return commandsContaining("-u root");
     }
@@ -94,7 +100,9 @@ final class FakeSystem implements ProcessStarter {
                 .map(Map.Entry::getValue)
                 .findFirst()
                 .orElse(new Answer(0, new byte[0]));
-        return new FakeProcess(answer, longRunning.stream().anyMatch(line::contains));
+        Process process = new FakeProcess(answer, longRunning.stream().anyMatch(line::contains));
+        started.put(line, process);
+        return process;
     }
 
     private static final class FakeProcess extends Process {
