@@ -79,9 +79,9 @@ public class WslDirectoryRemovalTest {
     @Test
     @DisplayName("a list of mounts that cannot be read or is empty keeps the folder")
     void keepsWithoutList() throws Exception {
-        assertFalse(stopWith(null).isEmpty());
+        assertEquals("because the mounts cannot be read", stopWith(null));
         assertTrue(Files.exists(volumeFile()));
-        assertFalse(stopWith("").isEmpty());
+        assertEquals("because the mounts cannot be read", stopWith(""));
         assertTrue(Files.exists(volumeFile()));
     }
 

@@ -1201,11 +1201,11 @@ public class WindowsDockerProvider extends DockerProvider {
         return "for n in 1 2 3 4 5; do " + isRunning + " || break; sleep 1; done; "
                 + "if " + isRunning + "; then " + keep + " its dockerd still runs; exit; fi; "
                 + "set -f; IFS=; directory=" + quoteForBash(directory) + "; umount $directory/data 2>/dev/null; "
-                + "resolved=$(realpath -e -- $directory) || { " + keep + " its path cannot be resolved; exit; }; "
+                + "resolved=$(realpath -e -- $directory 2>/dev/null) || { " + keep + " its path cannot be resolved; exit; }; "
                 + "count=0; while IFS=' ' read -r device point rest || [ ${#device} -gt 0 ]; do "
                 + "count=$((count+1)); printf -v point %b $point/; "
                 + "if [ ${point:0:${#resolved}+1} = $resolved/ ]; then " + keep + " this is mounted: $point; exit; fi; "
-                + "done </proc/self/mounts; "
+                + "done 2>/dev/null </proc/self/mounts; "
                 + "if [ $count -eq 0 ]; then " + keep + " the mounts cannot be read; exit; fi; "
                 + "rm -rf --one-file-system -- " + quoteForBash(directory) + " " + wslLogFile();
     }
