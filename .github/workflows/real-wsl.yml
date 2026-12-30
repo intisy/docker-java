@@ -1,0 +1,43 @@
+name: Real WSL
+
+on:
+  push:
+    branches: [ci/real-wsl]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      WSL_UTF8: '1'
+    steps:
+      - name: Start WSL2
+        shell: pwsh
+        run: |
+          wsl --version
+          wsl --install -d Ubuntu-24.04 --no-launch
+          "install exit $LASTEXITCODE"
+          wsl -l -v
+          wsl -d Ubuntu-24.04 -u root -e bash -c 'uname -a; id; ps -p 1 -o comm=; cat /etc/wsl.conf; ls -la /etc/sudoers.d; command -v socat docker cmp visudo'
+          "start exit $LASTEXITCODE"
+          wsl -l -v
+      - name: Loopback forwarding
+        shell: pwsh
+        run: |
+          Start-Process wsl -ArgumentList '-d','Ubuntu-24.04','-u','root','-e','python3','-m','http.server','8123','--bind','127.0.0.1' -NoNewWindow
+          Start-Sleep 5
+          curl.exe -s -o NUL -w "windows to wsl loopback: %{http_code}\n" http://localhost:8123/
+          exit 0
+      - name: Without administrator rights
+        shell: pwsh
+        run: |
+          net session; "elevated: net session exit $LASTEXITCODE"
+          $script = "$env:RUNNER_TEMP\basic.cmd"
+          "net session > $env:RUNNER_TEMP\basic.log 2>&1`r`necho net session %errorlevel% >> $env:RUNNER_TEMP\basic.log`r`nwsl -l -v >> $env:RUNNER_TEMP\basic.log 2>&1`r`nwsl -d Ubuntu-24.04 -e whoami >> $env:RUNNER_TEMP\basic.log 2>&1" | Set-Content $script -Encoding ascii
+          runas /trustlevel:0x20000 "cmd /c $script"
+          Start-Sleep 20
+          Get-Content "$env:RUNNER_TEMP\basic.log"
+          exit 0
