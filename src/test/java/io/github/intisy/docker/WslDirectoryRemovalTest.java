@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -65,6 +67,19 @@ public class WslDirectoryRemovalTest {
         String output = stopWith(ROOT_MOUNT + "/dev/sdc @/data/volumes/mine/_data ext4 rw,relatime 0 0\n");
 
         assertTrue(output.contains("/data/volumes/mine/_data"), output);
+        assertTrue(Files.exists(volumeFile()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"my app 2", "a 07", "100% 5%d %s", "back\\slash \\134 7", "tab\t1 # 3"})
+    @DisplayName("a name that the kernel escapes is recognized, also before a digit")
+    void keepsWithEscapedName(String name) throws Exception {
+        assumeFalse(ON_WINDOWS && (name.contains("\\") || name.contains("\t")), "Windows has no such names");
+        home = Files.createDirectory(home.resolveSibling(name));
+
+        String output = stopWith(ROOT_MOUNT + "/dev/sdc @/data/volumes/mine/_data ext4 rw,relatime 0 0\n");
+
+        assertTrue(output.contains(name + "/.docker-java/"), output);
         assertTrue(Files.exists(volumeFile()));
     }
 
@@ -138,7 +153,8 @@ public class WslDirectoryRemovalTest {
         }
         Files.deleteIfExists(mounts);
         if (mountLines != null) {
-            String mounted = forBash(instance(mountedBase).toRealPath()).replace("\\", "\\134").replace(" ", "\\040");
+            String mounted = forBash(instance(mountedBase).toRealPath()).replace("\\", "\\134").replace(" ", "\\040")
+                    .replace("\t", "\\011").replace("#", "\\043");
             Files.write(mounts, mountLines.replace("@", mounted).getBytes(StandardCharsets.UTF_8));
         }
         provider.stop();
@@ -162,7 +178,7 @@ public class WslDirectoryRemovalTest {
     }
 
     private static String forBash(Path path) {
-        String text = path.toString().replace('\\', '/');
+        String text = ON_WINDOWS ? path.toString().replace('\\', '/') : path.toString();
         return text.matches("[A-Za-z]:.*") ? "/" + Character.toLowerCase(text.charAt(0)) + text.substring(2) : text;
     }
 }
