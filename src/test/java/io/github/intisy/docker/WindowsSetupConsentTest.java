@@ -122,7 +122,7 @@ public class WindowsSetupConsentTest {
 
         provider.start();
 
-        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(END_FORWARDER, START_SERVICE, OPEN_FORWARDER), system.rootCommands());
         assertEquals("tcp://localhost:2375", provider.getDockerHost());
         assertEquals(1, questions.size());
         assertTrue(questions.get(0).contains("127.0.0.1"), questions.get(0));
@@ -133,7 +133,7 @@ public class WindowsSetupConsentTest {
         provider.stop();
         attached = null;
 
-        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(END_FORWARDER, START_SERVICE, OPEN_FORWARDER), system.rootCommands());
     }
 
     @Test
@@ -201,7 +201,7 @@ public class WindowsSetupConsentTest {
 
         provider.start();
 
-        assertEquals(Arrays.asList(START_SERVICE, INSTALL_SOCAT, END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(INSTALL_SOCAT, END_FORWARDER, START_SERVICE, OPEN_FORWARDER), system.rootCommands());
         assertEquals(1, questions.size());
         assertTrue(questions.get(0).contains("installs the socat package"), questions.get(0));
         assertTrue(questions.get(0).contains("starts the Docker service"), questions.get(0));
@@ -250,7 +250,7 @@ public class WindowsSetupConsentTest {
 
         assertThrows(RuntimeException.class, provider::start);
 
-        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER), system.rootCommands());
+        assertEquals(Collections.singletonList(END_FORWARDER), system.rootCommands());
     }
 
     @Test
@@ -262,7 +262,7 @@ public class WindowsSetupConsentTest {
 
         assertThrows(RuntimeException.class, provider::start);
 
-        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(END_FORWARDER, START_SERVICE, OPEN_FORWARDER), system.rootCommands());
     }
 
     @Test

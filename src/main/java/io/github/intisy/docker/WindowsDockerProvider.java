@@ -65,6 +65,10 @@ public class WindowsDockerProvider extends DockerProvider {
     private static final int FIRST_OWN_PORT = FORWARDED_PORT + 1;
     private static final int OWN_PORTS = 999;
     private static final int PORT_ATTEMPTS = 5;
+    private static final String LIST_DOCKERDS = "pgrep -a -x dockerd; echo status $?";
+    private static final String NO_DOCKERD = "status 1";
+    private static final Pattern ONLY_OWN_DOCKERDS =
+            Pattern.compile("(\\d+ dockerd .* --data-root .+/instances/[^/]+/data .*\\n)+status 0");
     private static final String KEPT = "because";
     /**
      * Runs socat until socat or the standard input ends, then kills it and the children that serve its
@@ -615,6 +619,8 @@ public class WindowsDockerProvider extends DockerProvider {
     private boolean usingExistingDaemon = false;
     private static final Object EXISTING_DAEMON_LOCK = new Object();
     private static HeldProcess forwarder;
+    /** Why the installed Docker cannot be used, null when nobody agreed to use it. */
+    private String forwarderProblem;
     private static final Set<WindowsDockerProvider> FORWARDER_USERS = new HashSet<>();
     
     private void startWsl2Docker() throws IOException, InterruptedException {
@@ -626,7 +632,15 @@ public class WindowsDockerProvider extends DockerProvider {
             stopWithTheProgram();
             usingExistingDaemon = tryConnectToExistingDaemon();
             if (!usingExistingDaemon) {
-                startOwnWslDaemon();
+                String dockerds = runWslCommand(LIST_DOCKERDS, 5);
+                refuseBesideRunningDocker(dockerds);
+                if (forwarderProblem != null) {
+                    log.info("Not using the Docker installed in WSL ({}): {}", wslDistro, forwarderProblem);
+                }
+                if (!isRestart) {
+                    warnAboutSharedNetwork();
+                }
+                startOwnWslDaemon(!dockerds.equals(NO_DOCKERD));
             }
             started = true;
         } finally {
@@ -639,7 +653,31 @@ public class WindowsDockerProvider extends DockerProvider {
         }
     }
 
-    private void startOwnWslDaemon() throws IOException, InterruptedException {
+    /**
+     * All dockerds of WSL share the bridge docker0 and the DOCKER chain of iptables, and a second one
+     * rewrites both, which cuts the containers of the first off the network until it is restarted.
+     */
+    private void refuseBesideRunningDocker(String dockerds) {
+        if (dockerds.equals(NO_DOCKERD) || ONLY_OWN_DOCKERDS.matcher(dockerds).matches()) {
+            return;
+        }
+        String problem = "Cannot start Docker: a Docker runs in WSL (" + wslDistro + "), or docker-java cannot tell whether one does,"
+                + " and a daemon of its own beside it would cut the containers of that Docker off the network.";
+        if (forwarderProblem != null) {
+            throw new RuntimeException(problem + " docker-java cannot use that Docker either: " + forwarderProblem);
+        }
+        throw new RuntimeException(SetupConsent.refusal(problem + " docker-java can use that Docker instead.",
+                "stop that Docker with 'wsl -d " + wslDistro + " -u root -- systemctl stop docker.service docker.socket'."));
+    }
+
+    private void warnAboutSharedNetwork() {
+        if (!runWslCommand("test -e /sys/class/net/docker0 && echo yes", 5).isEmpty()) {
+            log.warn("The network docker0 exists in WSL already, and all distributions share it. If another docker-java program"
+                    + " or a Docker in another distribution runs, its containers can now lose their network until it is restarted.");
+        }
+    }
+
+    private void startOwnWslDaemon(boolean isBesideAnother) throws IOException, InterruptedException {
         String wslHome = runWslCommand("echo $HOME", 5);
         if (wslHome.isEmpty()) {
             wslHome = "/home/" + runWslCommand("whoami", 5);
@@ -648,11 +686,6 @@ public class WindowsDockerProvider extends DockerProvider {
         
         String wslBase = getWslBaseDirectory();
         String directory = wslHome + "/" + wslBase + "/instances/" + instanceId;
-        String existingDocker = runWslCommand("pgrep -x dockerd", 5);
-        if (!existingDocker.isEmpty()) {
-            log.warn("Another dockerd process may be running (PIDs: {}). This might cause conflicts.", existingDocker.replace("\n", ", "));
-        }
-        
         if (!checkPasswordlessSudo()) {
             if (!consent.isGiven("Starting a Docker daemon in WSL (" + wslDistro + ") needs a sudo rule.\n" +
                     "This adds the rule " + DOCKERD_SUDO_RULE_FILE + ", with which your WSL user runs dockerd as root without\n" +
@@ -669,7 +702,7 @@ public class WindowsDockerProvider extends DockerProvider {
         log.debug("Passwordless sudo for dockerd is available");
         
         String isolationFlags = "";
-        if (!existingDocker.isEmpty()) {
+        if (isBesideAnother) {
             int subnetId = 18 + Math.abs(instanceId.hashCode() % 14);
             log.info("Another Docker daemon detected, using isolated subnet 172.{}.0.0/16", subnetId);
             isolationFlags = " --bip=172." + subnetId + ".0.1/16";
@@ -761,11 +794,6 @@ public class WindowsDockerProvider extends DockerProvider {
         
         String dockerds = runWslCommand("pgrep -a -x dockerd || echo '(none)'", 5);
         log.error("dockerd processes in WSL:\n{}", dockerds);
-        if (dockerds.contains("-H fd://")) {
-            log.error("The Docker service of WSL ({}) runs next to it. If the two disturb each other, stop the service:", wslDistro);
-            log.error("  wsl -d {} -u root -- systemctl stop docker.service docker.socket", wslDistro);
-        }
-        
         return portCheck.contains("LISTEN") && !isPortOpen("localhost", dockerPort) ? unreachableFromWindows()
                 : "Docker daemon in WSL2 failed to start. See logs above for details.";
     }
@@ -825,12 +853,12 @@ public class WindowsDockerProvider extends DockerProvider {
             }
             boolean socatInstalled = isSocatInstalled();
             if (!consent.isGiven(forwarderQuestion(socatInstalled))) {
-                log.warn("Not using the Docker installed in WSL ({}), since nobody agreed to it. A separate daemon is used,"
+                forwarderProblem = null;
+                log.warn("Not using the Docker installed in WSL ({}), since nobody agreed to it. A separate daemon is used if it does not run,"
                         + " in which that Docker's images and containers are not visible. {} to use it.",
                         wslDistro, SetupConsent.howToAllow());
                 return false;
             }
-            startDockerService();
             if ((socatInstalled || installSocat()) && openForwarder()) {
                 useForwarder();
                 log.info("Connected to the Docker installed in WSL2 at localhost:{}", dockerPort);
@@ -848,7 +876,8 @@ public class WindowsDockerProvider extends DockerProvider {
                 "- ends a socat forwarder that is already on port " + FORWARDED_PORT + "\n" +
                 "- opens port " + FORWARDED_PORT + " on 127.0.0.1 with socat until the provider is stopped or the program ends\n" +
                 "The port has no password. Every program and user on this computer can control Docker through it,\n" +
-                "which amounts to root inside WSL. Without a yes a separate daemon is started instead.";
+                "which amounts to root inside WSL. Without a yes a separate daemon is started instead,\n" +
+                "or the start fails if that Docker is running, since the two would disturb each other.";
     }
 
     private void useForwarder() {
@@ -869,7 +898,12 @@ public class WindowsDockerProvider extends DockerProvider {
         log.info("Installing socat for TCP forwarding...");
         String installResult = runWslCommandAsRoot("apt-get update -qq && apt-get install -y -qq socat 2>&1", 120);
         log.debug("socat install result: {}", installResult);
-        return isSocatInstalled();
+        if (isSocatInstalled()) {
+            return true;
+        }
+        forwarderProblem = "socat is missing and could not be installed with apt-get. Install it in WSL with the package"
+                + " manager of the distribution.";
+        return false;
     }
 
     /**
@@ -882,9 +916,12 @@ public class WindowsDockerProvider extends DockerProvider {
         endForwardersOnPort();
         pause(1000);
         if (isPortOpen("localhost", FORWARDED_PORT)) {
-            log.info("Another program listens on port {}, will use isolated daemon", FORWARDED_PORT);
+            forwarderProblem = "port " + FORWARDED_PORT + " is taken. Free it: 'sudo ss -tlnp' in WSL and 'netstat -ano' on"
+                    + " Windows show which program has it.";
             return false;
         }
+        startDockerService();
+        forwarderProblem = "it does not answer through port " + FORWARDED_PORT + ". 'service docker status' in WSL shows how it is.";
         boolean opened = false;
         try {
             forwarder = HeldProcess.start(processes, "wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", FORWARDER_COMMAND);

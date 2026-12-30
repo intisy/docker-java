@@ -92,6 +92,11 @@ so save your work there first. Most of the directory belongs to root, so then ru
 The library's own daemon takes a free port from 2376 to 3374, another one when a different program was faster, so ask
 `getDockerHost()` for it after `start()`. A second `start()` while Docker runs does nothing.
 
+All WSL distributions share one network, so when a second program starts such a daemon, or a Docker runs in another
+distribution, the containers that were there first can lose published ports and their way to the outside, also after the
+second daemon ended. For an installed Docker `systemctl restart docker` and a restart of its containers bring that back;
+for another program its own `stop()` and `start()`.
+
 ## Consent to system changes
 
 **If you used version 1.3.0 or earlier:** it took a missing answer as yes, so it may have written `sudo` rules without
@@ -144,7 +149,10 @@ already exists, and `stop()` ends the `dockerd` that the library itself started.
 that `dockerd` to end it when your program is gone.
 
 If nobody agrees to use the Docker already installed in WSL2, the library starts a separate daemon, in which that
-Docker's images and containers are not visible, and logs a warning.
+Docker's images and containers are not visible, and logs a warning. It does so only while that Docker is stopped. While it
+runs, `start()` fails and says what to set, because a second daemon would cut that Docker's containers off the network. It
+also fails when you agreed but that Docker cannot be used: when `socat` is missing and `apt-get` cannot install it, or
+when port 2375 is taken.
 
 ## Settings
 
