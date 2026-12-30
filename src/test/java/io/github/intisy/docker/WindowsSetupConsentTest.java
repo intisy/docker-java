@@ -32,8 +32,8 @@ public class WindowsSetupConsentTest {
             + "else echo 'alice ALL=(ALL) NOPASSWD: /usr/bin/dockerd' > /etc/sudoers.d/dockerd && chmod 440 /etc/sudoers.d/dockerd; fi";
     private static final String END_FORWARDER = AS_ROOT + "pkill -9 -f 'socat.*[:]2375'";
     private static final String OPEN_FORWARDER = AS_ROOT
-            + "exec socat TCP-LISTEN:2375,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock "
-            + "</dev/null >/tmp/socat-2375.log 2>&1";
+            + "exec 3<&0; setsid socat TCP-LISTEN:2375,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock </dev/null 3<&- & "
+            + "child=$!; trap 'kill -9 -- -$child $child $!' EXIT; trap exit HUP INT TERM; cat <&3 >/dev/null & wait -n";
     private static final String START_SERVICE = AS_ROOT + "service docker start 2>&1";
     private static final String INSTALL_SOCAT = AS_ROOT + "apt-get update -qq && apt-get install -y -qq socat 2>&1";
 
@@ -51,37 +51,6 @@ public class WindowsSetupConsentTest {
         DockerProvider.resetBaseDirectory();
         if (attached != null) {
             attached.stop();
-        }
-    }
-
-    /** Answers for the network and skips the waiting. */
-    private static final class TestProvider extends WindowsDockerProvider {
-        private boolean portTaken;
-        private boolean daemonAnswers = true;
-        private final List<String> triedHosts = new ArrayList<>();
-
-        TestProvider(FakeSystem system, SetupConsent consent) {
-            super(system, consent);
-        }
-
-        @Override
-        void pause(long milliseconds) {
-        }
-
-        @Override
-        boolean isPortOpen(String host, int port) {
-            triedHosts.add(host);
-            return portTaken;
-        }
-
-        @Override
-        long daemonTimeoutMillis() {
-            return 50;
-        }
-
-        @Override
-        boolean testDockerConnection(String host, int port) {
-            return daemonAnswers && "localhost".equals(host);
         }
     }
 
@@ -124,7 +93,7 @@ public class WindowsSetupConsentTest {
     @Test
     @DisplayName("without an answer the Docker service is not started")
     void noAnswerStartsNoService() {
-        FakeSystem system = dockerRunningInWsl().answer("/proc/net/unix", 0, "no");
+        FakeSystem system = dockerRunningInWsl();
 
         startFails(system, NOBODY_ANSWERS);
 
@@ -137,7 +106,7 @@ public class WindowsSetupConsentTest {
     void autoSetupFalseTouchesNothing() {
         System.setProperty("docker.auto.setup", "false");
         FakeSystem system = dockerRunningInWsl()
-                .answer("/proc/net/unix", 0, "no")
+                
                 .answer("command -v socat", 0, "");
 
         startFails(system, YES);
@@ -153,17 +122,18 @@ public class WindowsSetupConsentTest {
 
         provider.start();
 
-        assertEquals(Arrays.asList(END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER), system.rootCommands());
         assertEquals("tcp://localhost:2375", provider.getDockerHost());
         assertEquals(1, questions.size());
         assertTrue(questions.get(0).contains("127.0.0.1"), questions.get(0));
         assertFalse(questions.get(0).contains("installs"), questions.get(0));
-        assertFalse(questions.get(0).contains("starts the Docker service"), questions.get(0));
+        assertTrue(questions.get(0).contains("starts the Docker service if it is not running, which keeps running afterwards"),
+                questions.get(0));
 
         provider.stop();
         attached = null;
 
-        assertEquals(Arrays.asList(END_FORWARDER, OPEN_FORWARDER, END_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER, END_FORWARDER), system.rootCommands());
     }
 
     @Test
@@ -202,7 +172,7 @@ public class WindowsSetupConsentTest {
     }
 
     private static void assertSystemUntouchedButForDaemon(FakeSystem system) {
-        assertEquals(Collections.emptyList(), system.rootCommands());
+        assertEquals(system.commandsContaining("pkill -f 'dockerd"), system.rootCommands());
         assertEquals(1, system.commandsContaining("sudo -n dockerd -H").size());
     }
 
@@ -224,7 +194,6 @@ public class WindowsSetupConsentTest {
     @DisplayName("the question names every step: service, socat and port")
     void oneQuestionNamesEveryStep() throws Exception {
         FakeSystem system = dockerRunningInWsl()
-                .answersInTurn("/proc/net/unix", "no", "yes")
                 .answersInTurn("command -v socat", "", "/usr/bin/socat");
         TestProvider provider = attached = new TestProvider(system, answering("port 2375", "y"));
 
@@ -279,7 +248,7 @@ public class WindowsSetupConsentTest {
 
         assertThrows(RuntimeException.class, provider::start);
 
-        assertEquals(Collections.singletonList(END_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER), system.rootCommands());
     }
 
     @Test
@@ -291,7 +260,7 @@ public class WindowsSetupConsentTest {
 
         assertThrows(RuntimeException.class, provider::start);
 
-        assertEquals(Arrays.asList(END_FORWARDER, OPEN_FORWARDER, END_FORWARDER), system.rootCommands());
+        assertEquals(Arrays.asList(START_SERVICE, END_FORWARDER, OPEN_FORWARDER, END_FORWARDER), system.rootCommands());
     }
 
     @Test
@@ -442,8 +411,8 @@ public class WindowsSetupConsentTest {
         assertTrue(failure.getMessage().contains("wsl --shutdown"), failure.getMessage());
         assertEquals(Collections.singleton("localhost"), new java.util.HashSet<>(provider.triedHosts));
         assertEquals(1, system.commandsContaining("sudo -n dockerd -H").size());
-        assertEquals(1, system.rootCommands().size());
-        assertTrue(system.rootCommands().get(0).contains("pkill -f 'dockerd"), system.rootCommands().get(0));
+        assertEquals(2, system.rootCommands().size());
+        assertTrue(system.rootCommands().get(1).contains("-c pkill -f 'dockerd"), system.rootCommands().get(1));
     }
 
     @Test

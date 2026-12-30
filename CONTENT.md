@@ -70,6 +70,13 @@ longer through the address of WSL.
 WSL2 passes the port on to Windows through `localhostForwarding`, which is on by default. If you switched it off in
 `%UserProfile%\.wslconfig`, set `localhostForwarding=true` below `[wsl2]` and run `wsl --shutdown`.
 
+Both the library's own daemon in WSL2 and the port to the Docker already installed there last as long as your program:
+
+- `stop()` ends them, and so does a normal end of the program that forgot to call it.
+- If the program crashes or is killed, its connection into WSL closes, and WSL ends them within seconds. The directory
+  of the library's own daemon below `~/.docker-java/instances` in WSL then stays, with its images.
+- The Docker service that was already installed in WSL keeps running in every case.
+
 ## Consent to system changes
 
 **If you used version 1.3.0 or earlier:** it took a missing answer as yes, so it may have written `sudo` rules without
@@ -98,7 +105,7 @@ On Windows the library may need to do one of these, and does none of them withou
 
 - install Ubuntu in WSL2, or enable a Windows feature, as administrator
 - install Docker in WSL2 as root
-- use the Docker already installed in WSL2: as root, start its service, install `socat` and open port 2375 on 127.0.0.1
+- use the Docker already installed in WSL2: as root, start its service if it is not running, install `socat` and open port 2375 on 127.0.0.1
 - add a `sudo` rule that lets your WSL user run `dockerd` without a password, which amounts to root for that user
 - install the NVIDIA Container Toolkit in WSL2 as root
 
@@ -118,7 +125,8 @@ every `start()` when Docker is already installed in WSL2. `-Ddocker.auto.setup=t
 the same as leaving it out.
 
 Two things run as root in WSL2 without a question, whatever is set: `start()` runs `dockerd` through a `sudo` rule that
-already exists, and `stop()` ends the `dockerd` that the library itself started.
+already exists, and `stop()` ends the `dockerd` that the library itself started. A small process as root waits beside
+that `dockerd` to end it when your program is gone.
 
 If nobody agrees to use the Docker already installed in WSL2, the library starts a separate daemon, in which that
 Docker's images and containers are not visible, and logs a warning.

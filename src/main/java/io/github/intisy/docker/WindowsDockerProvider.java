@@ -13,11 +13,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
-import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -40,7 +38,7 @@ import static io.github.intisy.docker.IOUtils.readAllBytes;
  * </ul>
  * Two things run as root in WSL without a question, whatever is set: {@link #start()} runs dockerd through
  * a sudo rule that already allows it without a password, and {@link #stop()} ends the dockerd this
- * provider started with {@code pkill} as root.
+ * provider started with {@code pkill} as root, as does a guard when the program ends without it.
  *
  * @author Finn Birich
  */
@@ -56,9 +54,17 @@ public class WindowsDockerProvider extends DockerProvider {
     private static final String DOCKERD_SUDO_RULE_COMMAND =
             "echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee " + MANUAL_SUDO_RULE_FILE
             + " && sudo chmod 440 " + MANUAL_SUDO_RULE_FILE;
+    private static final int FORWARDED_PORT = 2375;
+    /**
+     * Runs socat until socat or the standard input ends, then kills it and the children that serve its
+     * connections, which is why it gets a process group of its own. A command in the background reads
+     * from /dev/null, so cat gets the standard input as descriptor 3.
+     */
+    private static final String FORWARDER_COMMAND = String.format("exec 3<&0; "
+            + "setsid socat TCP-LISTEN:%d,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock </dev/null 3<&- & "
+            + "child=$!; trap 'kill -9 -- -$child $child $!' EXIT; trap exit HUP INT TERM; cat <&3 >/dev/null & wait -n", FORWARDED_PORT);
     private static final String DOCKER_INSTALL_COMMANDS =
             "'curl -fsSL https://get.docker.com | sh' and 'sudo usermod -aG docker $USER'";
-    private static final int FORWARDED_PORT = 2375;
     private static final Pattern LINUX_USER_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_.-]*");
 
     private final String instanceId;
@@ -71,6 +77,10 @@ public class WindowsDockerProvider extends DockerProvider {
 
     private DockerClient dockerClient;
     private Process dockerProcess;
+    private HeldProcess wslDaemon;
+    /** Ends the daemon as root when this program is gone, which the user that started it may not do. */
+    private HeldProcess wslDaemonGuard;
+    private Thread exitHook;
     private boolean usingWsl2 = false;
     private String wslSocketPath;
     private final ProcessStarter processes;
@@ -94,42 +104,42 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     /**
-     * Run a command in WSL as the root user (using {@code wsl -u root}).
-     * This avoids the need for sudo/passwordless-sudo configuration.
+     * Runs a command in WSL as root, which needs neither sudo nor a sudo rule.
      *
-     * @param command        Shell command to execute
-     * @param timeoutSeconds Maximum seconds to wait
-     * @return Combined stdout/stderr output, trimmed
+     * @return Combined stdout/stderr output without the notices of WSL, trimmed
      */
     private String runWslCommandAsRoot(String command, int timeoutSeconds) {
+        return runInWsl(timeoutSeconds, "wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", command);
+    }
+
+    private String runWslCommand(String command, int timeoutSeconds) {
+        return runInWsl(timeoutSeconds, "wsl", "-d", wslDistro, "-e", "bash", "-c", command);
+    }
+
+    private String runInWsl(int timeoutSeconds, String... command) {
         try {
-            Process process = processes.start("wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", command);
-
-            StringBuilder output = new StringBuilder();
-            Thread reader = new Thread(() -> {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        output.append(line).append("\n");
-                    }
-                } catch (IOException e) {
-                    log.debug("Error reading process output: {}", e.getMessage());
-                }
-            });
-            reader.start();
-
-            boolean completed = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-            reader.join(1000);
-
-            if (!completed) {
-                process.destroyForcibly();
-                log.warn("WSL root command timed out after {} seconds", timeoutSeconds);
+            ProcessRunner.Result result = ProcessRunner.run(processes, TimeUnit.SECONDS.toMillis(timeoutSeconds), command);
+            if (result.timedOut) {
+                log.warn("WSL command timed out after {} seconds", timeoutSeconds);
             }
-
-            return withoutWslNotices(output.toString());
-        } catch (IOException | InterruptedException e) {
-            log.debug("WSL root command failed: {}", e.getMessage());
+            return withoutWslNotices(result.output);
+        } catch (IOException e) {
+            log.debug("WSL command failed: {}", e.getMessage());
             return "";
+        }
+    }
+
+    /**
+     * Lets a cleanup finish on an interrupted thread, on which every wait would end at once.
+     */
+    private static void evenIfInterrupted(Runnable cleanup) {
+        boolean wasInterrupted = Thread.interrupted();
+        try {
+            cleanup.run();
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -138,8 +148,15 @@ public class WindowsDockerProvider extends DockerProvider {
      * of the command.
      */
     private static String withoutWslNotices(String output) {
-        return Arrays.stream(output.split("\\R")).filter(line -> !line.startsWith("wsl: "))
-                .collect(Collectors.joining("\n")).trim();
+        StringBuilder kept = new StringBuilder();
+        for (String line : output.split("\\R")) {
+            if (line.startsWith("wsl: ")) {
+                log.debug("Left out a notice of WSL: {}", line);
+            } else {
+                kept.append(line).append('\n');
+            }
+        }
+        return kept.toString().trim();
     }
 
     @Override
@@ -194,23 +211,12 @@ public class WindowsDockerProvider extends DockerProvider {
     private void ensureWsl2DockerInstalled() throws IOException {
         log.info("Checking Docker installation in WSL2 (distro: {})...", wslDistro);
         
-        try {
-            Process checkProcess = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", "command -v dockerd");
-            byte[] output = readAllBytes(checkProcess.getInputStream());
-            int exitCode = checkProcess.waitFor();
-            
-            String dockerd = withoutWslNotices(new String(output));
-            log.debug("dockerd check exit code: {}, output: {}", exitCode, dockerd);
-            
-            if (exitCode != 0 || dockerd.isEmpty()) {
-                log.info("Docker not found in WSL2");
-                installDockerInWsl2();
-            } else {
-                log.info("Docker is already installed in WSL2 at: {}", dockerd);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Interrupted while checking WSL2 Docker installation", e);
+        String dockerd = runWslCommand("command -v dockerd", 10);
+        if (dockerd.isEmpty()) {
+            log.info("Docker not found in WSL2");
+            installDockerInWsl2();
+        } else {
+            log.info("Docker is already installed in WSL2 at: {}", dockerd);
         }
     }
 
@@ -219,7 +225,7 @@ public class WindowsDockerProvider extends DockerProvider {
             return false;
         }
         
-        String result = runWslCommand("command -v nvidia-container-toolkit && echo installed || echo missing", false, 5);
+        String result = runWslCommand("command -v nvidia-container-toolkit && echo installed || echo missing", 5);
         return result.contains("installed");
     }
 
@@ -228,7 +234,7 @@ public class WindowsDockerProvider extends DockerProvider {
             return false;
         }
         
-        String result = runWslCommand("nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1", false, 10);
+        String result = runWslCommand("nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1", 10);
         boolean available = !result.isEmpty() && !result.contains("not found") && !result.contains("error");
         log.debug("NVIDIA GPU check result: {} (available: {})", result.trim(), available);
         return available;
@@ -348,15 +354,7 @@ public class WindowsDockerProvider extends DockerProvider {
             String groupResult = runWslCommandAsRoot("usermod -aG docker " + wslUser, 10);
             log.debug("usermod result: {}", groupResult);
 
-            Process verifyProcess = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", "command -v dockerd");
-            byte[] verifyOutput = readAllBytes(verifyProcess.getInputStream());
-            try {
-                verifyProcess.waitFor(5, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted while verifying Docker installation", e);
-            }
-            String verifyStr = withoutWslNotices(new String(verifyOutput));
+            String verifyStr = runWslCommand("command -v dockerd", 10);
 
             if (verifyStr.isEmpty()) {
                 log.error("Automatic Docker installation may have failed. Please check the output above.");
@@ -478,7 +476,7 @@ public class WindowsDockerProvider extends DockerProvider {
      * and {@code wsl} mixes its own warnings into the output. So only a plain name is accepted.
      */
     private String requireWslUser(String manualSteps) throws IOException {
-        String user = runWslCommand("whoami", false, 5);
+        String user = runWslCommand("whoami", 5);
         if ("ALL".equals(user) || !LINUX_USER_NAME.matcher(user).matches()) {
             throw new IOException("docker-java cannot set this up for the WSL user name '" + user
                     + "'. Do it yourself: in 'wsl -d " + wslDistro + "' run " + manualSteps);
@@ -546,25 +544,35 @@ public class WindowsDockerProvider extends DockerProvider {
     private int dockerPort;
     private boolean usingExistingDaemon = false;
     private static final Object EXISTING_DAEMON_LOCK = new Object();
-    private static volatile boolean existingDaemonSetup = false;
-    private static Process forwarderProcess;
+    private static HeldProcess forwarder;
     
     private void startWsl2Docker() throws IOException, InterruptedException {
         ensureInstalled();
         
-        if (tryConnectToExistingDaemon()) {
-            log.info("Connected to existing Docker daemon in WSL2");
-            usingExistingDaemon = true;
-            return;
+        boolean started = false;
+        try {
+            stopWithTheProgram();
+            usingExistingDaemon = tryConnectToExistingDaemon();
+            if (!usingExistingDaemon) {
+                startOwnWslDaemon();
+            }
+            started = true;
+        } finally {
+            if (!started) {
+                stopOwnWslDaemon();
+                forgetExitHook();
+            }
         }
-        
+    }
+
+    private void startOwnWslDaemon() throws IOException, InterruptedException {
         dockerPort = 2375 + Math.abs(instanceId.hashCode() % 1000);
         wslSocketPath = "tcp://127.0.0.1:" + dockerPort;
         String wslLogFile = "/tmp/docker-java-" + instanceId + ".log";
         
-        String wslHome = runWslCommand("echo $HOME", false, 5);
+        String wslHome = runWslCommand("echo $HOME", 5);
         if (wslHome.isEmpty()) {
-            wslHome = "/home/" + runWslCommand("whoami", false, 5);
+            wslHome = "/home/" + runWslCommand("whoami", 5);
         }
         log.debug("WSL home directory: {}", wslHome);
         
@@ -575,12 +583,12 @@ public class WindowsDockerProvider extends DockerProvider {
         String wslPidFile = wslBaseDir + "/docker.pid";
         
         log.debug("Creating directories in WSL2 (distro: {})...", wslDistro);
-        String mkdirResult = runWslCommand("mkdir -p " + quoteForBash(wslDataDir) + " " + quoteForBash(wslExecDir) + " && echo ok", false, 10);
+        String mkdirResult = runWslCommand("mkdir -p " + quoteForBash(wslDataDir) + " " + quoteForBash(wslExecDir) + " && echo ok", 10);
         log.debug("mkdir result: {}", mkdirResult);
         
-        runWslCommand("rm -f " + wslSocketPath, false, 5);
+        runWslCommand("rm -f " + wslSocketPath, 5);
         
-        String existingDocker = runWslCommand("pgrep -f 'dockerd' 2>/dev/null", false, 5);
+        String existingDocker = runWslCommand("pgrep -x dockerd", 5);
         if (!existingDocker.isEmpty()) {
             log.warn("Another dockerd process may be running (PIDs: {}). This might cause conflicts.", existingDocker.replace("\n", ", "));
         }
@@ -602,11 +610,8 @@ public class WindowsDockerProvider extends DockerProvider {
         
         log.debug("Passwordless sudo for dockerd is available");
         
-        String existingDockerds = runWslCommand("pgrep -x dockerd 2>/dev/null | wc -l", false, 5).trim();
-        boolean otherDockerdRunning = !"0".equals(existingDockerds) && !existingDockerds.isEmpty();
-        
         String isolationFlags = "";
-        if (otherDockerdRunning) {
+        if (!existingDocker.isEmpty()) {
             int subnetId = 18 + Math.abs(instanceId.hashCode() % 14);
             log.info("Another Docker daemon detected, using isolated subnet 172.{}.0.0/16", subnetId);
             isolationFlags = " --bip=172." + subnetId + ".0.1/16";
@@ -620,69 +625,54 @@ public class WindowsDockerProvider extends DockerProvider {
         
         log.debug("Docker command: {}", dockerdCmd);
         
-        String versionCheck = runWslCommand("sudo -n dockerd --version 2>&1", false, 10);
+        String versionCheck = runWslCommand("sudo -n dockerd --version 2>&1", 10);
         log.debug("dockerd version check: {}", versionCheck);
         
-        runWslCommand("rm -f " + wslLogFile, false, 5);
+        runWslCommand("rm -f " + wslLogFile, 5);
         
         log.debug("Executing dockerd command...");
-        dockerProcess = processes.start(
-                "wsl", "-d", wslDistro, "--", "bash", "-c",
+        wslDaemonGuard = HeldProcess.start(processes, "wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c",
+                "trap : HUP INT TERM; cat >/dev/null; " + endDaemonCommand());
+        wslDaemon = HeldProcess.start(processes, "wsl", "-d", wslDistro, "--", "bash", "-c",
                 "echo 'Starting dockerd...' >> " + wslLogFile + " && " +
-                dockerdCmd + " >> " + wslLogFile + " 2>&1"
-        );
+                dockerdCmd + " >> " + wslLogFile + " 2>&1");
         
         pause(8000);
         
-        if (!dockerProcess.isAlive()) {
-            byte[] output = readAllBytes(dockerProcess.getInputStream());
-            String outputStr = new String(output).trim();
-            log.error("WSL process died. Output: {}", outputStr.isEmpty() ? "(empty)" : outputStr);
+        if (!wslDaemon.isAlive()) {
+            String output = wslDaemon.latestOutput();
+            log.error("WSL process died. Output: {}", output.isEmpty() ? "(empty)" : output);
             
-            String logContent = runWslCommand("cat " + wslLogFile + " 2>/dev/null || echo '(no log)'", false, 5);
+            String logContent = runWslCommand("cat " + wslLogFile + " 2>/dev/null || echo '(no log)'", 5);
             log.error("Log file contents:\n{}", logContent);
             
             throw new RuntimeException("dockerd failed to start. Check logs above.");
         }
         
-        String dockerdCheck = runWslCommand("pgrep -x dockerd && echo 'running' || echo 'not running'", false, 5);
-        log.debug("dockerd process check: {}", dockerdCheck.trim());
-        
-        String earlyLog = runWslCommand("cat " + wslLogFile + " 2>/dev/null | head -20", false, 5);
+        String earlyLog = runWslCommand("cat " + wslLogFile + " 2>/dev/null | head -20", 5);
         if (!earlyLog.isEmpty()) {
             log.debug("Early log output:\n{}", earlyLog);
         }
         
-        String ourDockerd = runWslCommand("pgrep -af 'dockerd.*" + dockerPort + "' 2>/dev/null || echo 'not found'", false, 5);
-        log.debug("Our dockerd process (by port {}): {}", dockerPort, ourDockerd.trim());
-        
         log.debug("WSL process is alive, waiting for port {}...", dockerPort);
 
         if (!waitForWslSocket()) {
-            String portCheck = runWslCommand("ss -tlnp 2>/dev/null | grep " + dockerPort + " || echo 'port not found'", false, 5);
+            String portCheck = runWslCommand("ss -tlnp 2>/dev/null | grep " + dockerPort + " || echo 'port not found'", 5);
             log.error("Port {} status after wait: {}", dockerPort, portCheck.trim());
-            String logContent = runWslCommand("cat " + wslLogFile + " 2>/dev/null", false, 5);
+            String logContent = runWslCommand("cat " + wslLogFile + " 2>/dev/null", 5);
             if (!logContent.isEmpty()) {
                 log.error("Docker daemon log:\n{}", logContent);
             } else {
                 log.error("Docker daemon log is empty.");
             }
             
-            String dockerdPs = runWslCommand("ps aux | grep dockerd | grep -v grep || echo 'no dockerd process'", false, 5);
-            log.error("dockerd processes in WSL:\n{}", dockerdPs);
-            
-            String psOutput = runWslCommand("pgrep -af 'dockerd.*" + dockerPort + "' 2>/dev/null || echo '(none with our port)'", false, 5);
-            log.error("Our dockerd process: {}", psOutput);
-            
-            String allDockerds = runWslCommand("pgrep -af dockerd 2>/dev/null || echo '(none)'", false, 5);
-            if (allDockerds.contains("-H fd://")) {
-                log.error("");
-                log.error("Docker Desktop's dockerd is running in WSL2.");
-                log.error("Stop it with: wsl -d {} -- sudo systemctl stop docker", wslDistro);
+            String dockerds = runWslCommand("pgrep -a -x dockerd || echo '(none)'", 5);
+            log.error("dockerd processes in WSL:\n{}", dockerds);
+            if (dockerds.contains("-H fd://")) {
+                log.error("The Docker service of WSL ({}) runs next to it. If the two disturb each other, stop the service:", wslDistro);
+                log.error("  wsl -d {} -u root -- systemctl stop docker.service docker.socket", wslDistro);
             }
             
-            stopWslDaemon();
-            dockerProcess.destroyForcibly();
             if (portCheck.contains("LISTEN")) {
                 throw new RuntimeException(unreachableFromWindows());
             }
@@ -738,43 +728,37 @@ public class WindowsDockerProvider extends DockerProvider {
      * forwarding a TCP port to it. All of it runs as root, so all of it is asked for in one question.
      * Uses synchronization to prevent race conditions when multiple threads call this.
      */
-    private boolean tryConnectToExistingDaemon() {
+    private boolean tryConnectToExistingDaemon() throws InterruptedException {
         synchronized (EXISTING_DAEMON_LOCK) {
-            if (existingDaemonSetup) {
+            if (forwarder != null && forwarder.isAlive()) {
                 useForwarder();
                 log.info("Using existing Docker daemon connection on port {}", dockerPort);
                 return true;
             }
-            try {
-                boolean serviceRuns = isDockerListening();
-                boolean socatInstalled = isSocatInstalled();
-                if (!consent.isGiven(forwarderQuestion(serviceRuns, socatInstalled))) {
-                    log.warn("Not using the Docker installed in WSL ({}), since nobody agreed to it. A separate daemon is used,"
-                            + " in which that Docker's images and containers are not visible. {} to use it.",
-                            wslDistro, SetupConsent.howToAllow());
-                    return false;
-                }
-                if ((serviceRuns || startDockerService()) && (socatInstalled || installSocat()) && openForwarder()) {
-                    useForwarder();
-                    existingDaemonSetup = true;
-                    log.info("Connected to Docker daemon via TCP at localhost:{}", dockerPort);
-                    return true;
-                }
-                return false;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            boolean socatInstalled = isSocatInstalled();
+            if (!consent.isGiven(forwarderQuestion(socatInstalled))) {
+                log.warn("Not using the Docker installed in WSL ({}), since nobody agreed to it. A separate daemon is used,"
+                        + " in which that Docker's images and containers are not visible. {} to use it.",
+                        wslDistro, SetupConsent.howToAllow());
                 return false;
             }
+            startDockerService();
+            if ((socatInstalled || installSocat()) && openForwarder()) {
+                useForwarder();
+                log.info("Connected to the Docker installed in WSL2 at localhost:{}", dockerPort);
+                return true;
+            }
+            return false;
         }
     }
 
-    private String forwarderQuestion(boolean serviceRuns, boolean socatInstalled) {
+    private String forwarderQuestion(boolean socatInstalled) {
         return "docker-java can use the Docker that is installed in WSL (" + wslDistro + ").\n" +
                 "For that it does the following as root inside WSL:\n" +
-                (serviceRuns ? "" : "- starts the Docker service, which keeps running afterwards\n") +
+                "- starts the Docker service if it is not running, which keeps running afterwards\n" +
                 (socatInstalled ? "" : "- installs the socat package\n") +
                 "- ends a socat forwarder that is already on port " + FORWARDED_PORT + "\n" +
-                "- opens port " + FORWARDED_PORT + " on 127.0.0.1 with socat until the provider is stopped\n" +
+                "- opens port " + FORWARDED_PORT + " on 127.0.0.1 with socat until the provider is stopped or the program ends\n" +
                 "The port has no password. Every program and user on this computer can control Docker through it,\n" +
                 "which amounts to root inside WSL. Without a yes a separate daemon is started instead.";
     }
@@ -783,24 +767,13 @@ public class WindowsDockerProvider extends DockerProvider {
         dockerPort = FORWARDED_PORT;
     }
 
-    /**
-     * @implNote The socket file outlives a stopped service, so the kernel's list of open sockets is asked.
-     */
-    private boolean isDockerListening() {
-        return "yes".equals(runWslCommand(
-                "grep -qE ' (/var)?/run/docker[.]sock$' /proc/net/unix && echo yes || echo no", false, 5));
-    }
-
-    private boolean startDockerService() throws InterruptedException {
-        log.info("Docker daemon not running, attempting to start it...");
-        String startResult = runWslCommandAsRoot("service docker start 2>&1", 30);
-        log.debug("Docker service start result: {}", startResult);
-        pause(3000);
-        return isDockerListening();
+    private void startDockerService() {
+        String result = runWslCommandAsRoot("service docker start 2>&1", 30);
+        log.debug("Docker service start result: {}", result);
     }
 
     private boolean isSocatInstalled() {
-        return !runWslCommand("command -v socat 2>/dev/null || echo ''", false, 5).isEmpty();
+        return !runWslCommand("command -v socat 2>/dev/null || echo ''", 5).isEmpty();
     }
 
     private boolean installSocat() {
@@ -823,44 +796,44 @@ public class WindowsDockerProvider extends DockerProvider {
             log.info("Another program listens on port {}, will use isolated daemon", FORWARDED_PORT);
             return false;
         }
-        if (!startForwarder()) {
-            return false;
-        }
-        pause(2000);
-        if (testDockerConnection("localhost", FORWARDED_PORT)) {
-            return true;
-        }
-        String socatLog = runWslCommand("tail -10 /tmp/socat-" + FORWARDED_PORT + ".log 2>/dev/null || echo '(no log)'", false, 5);
-        log.info("Connection failed, socat log: {}", socatLog);
-        closeForwarder();
-        return false;
-    }
-
-    /**
-     * @implNote The process is held like the one of the library's own daemon: what a finished WSL command
-     * leaves in the background is ended with it.
-     */
-    private boolean startForwarder() {
+        boolean opened = false;
         try {
-            forwarderProcess = processes.start("wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", String.format(
-                    "exec socat TCP-LISTEN:%1$d,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/var/run/docker.sock </dev/null >/tmp/socat-%1$d.log 2>&1",
-                    FORWARDED_PORT));
-            return true;
+            forwarder = HeldProcess.start(processes, "wsl", "-d", wslDistro, "-u", "root", "-e", "bash", "-c", FORWARDER_COMMAND);
+            opened = isForwarderAnswering();
+            if (!opened) {
+                log.info("The Docker installed in WSL2 is not reachable through port {}. Output: {}", FORWARDED_PORT, forwarder.latestOutput());
+            }
         } catch (IOException e) {
             log.warn("Could not start the forwarder in WSL ({}): {}", wslDistro, e.getMessage());
-            return false;
+        } finally {
+            if (!opened) {
+                closeForwarder();
+            }
         }
+        return opened;
+    }
+
+    private boolean isForwarderAnswering() throws InterruptedException {
+        for (int attempt = 0; attempt < 10 && forwarder.isAlive(); attempt++) {
+            pause(1000);
+            if (testDockerConnection("localhost", FORWARDED_PORT)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * @implNote The brackets keep the pattern from matching the command line that carries it.
      */
     private void closeForwarder() {
-        runWslCommandAsRoot("pkill -9 -f 'socat.*[:]" + FORWARDED_PORT + "'", 10);
-        if (forwarderProcess != null) {
-            forwarderProcess.destroy();
-            forwarderProcess = null;
-        }
+        evenIfInterrupted(() -> {
+            if (forwarder != null) {
+                forwarder.end();
+                forwarder = null;
+            }
+            runWslCommandAsRoot("pkill -9 -f 'socat.*[:]" + FORWARDED_PORT + "'", 10);
+        });
     }
     
     /**
@@ -868,12 +841,12 @@ public class WindowsDockerProvider extends DockerProvider {
      */
     boolean testDockerConnection(String host, int port) {
         try {
-            log.info("Testing Docker connection to {}:{}...", host, port);
+            log.debug("Testing Docker connection to {}:{}...", host, port);
             
             java.net.Socket socket = new java.net.Socket();
             socket.connect(new java.net.InetSocketAddress(host, port), 3000);
             socket.close();
-            log.info("TCP socket connection successful to {}:{}", host, port);
+            log.debug("TCP socket connection successful to {}:{}", host, port);
             
             java.net.URL url = new java.net.URL("http://" + host + ":" + port + "/version");
             java.net.HttpURLConnection conn = (java.net.HttpURLConnection) url.openConnection();
@@ -883,19 +856,19 @@ public class WindowsDockerProvider extends DockerProvider {
             conn.disconnect();
             
             if (responseCode == 200) {
-                log.info("Docker API responding at {}:{}", host, port);
+                log.debug("Docker API responding at {}:{}", host, port);
                 return true;
             }
-            log.info("Docker API returned HTTP {} at {}:{}", responseCode, host, port);
+            log.debug("Docker API returned HTTP {} at {}:{}", responseCode, host, port);
             return false;
         } catch (java.net.ConnectException e) {
-            log.info("Connection refused to {}:{} - socat may not be forwarding correctly", host, port);
+            log.debug("Connection refused to {}:{}", host, port);
             return false;
         } catch (java.net.SocketTimeoutException e) {
-            log.info("Connection timeout to {}:{}", host, port);
+            log.debug("Connection timeout to {}:{}", host, port);
             return false;
         } catch (IOException e) {
-            log.info("Connection test failed for {}:{} - {}: {}", host, port, e.getClass().getSimpleName(), e.getMessage());
+            log.debug("Connection test failed for {}:{} - {}: {}", host, port, e.getClass().getSimpleName(), e.getMessage());
             return false;
         }
     }
@@ -904,44 +877,13 @@ public class WindowsDockerProvider extends DockerProvider {
      * Check if passwordless sudo is available for dockerd.
      */
     private boolean checkPasswordlessSudo() {
-        try {
-            Process process = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c",
-                    "sudo -n dockerd --version >/dev/null 2>&1 && echo yes || echo no");
-            byte[] output = readAllBytes(process.getInputStream());
-            boolean completed = process.waitFor(5, TimeUnit.SECONDS);
-            
-            if (!completed) {
-                log.debug("sudo check timed out");
-                return false;
-            }
-            
-            String result = withoutWslNotices(new String(output));
-            boolean hasPasswordlessSudo = "yes".equals(result);
-            log.debug("Passwordless sudo for dockerd: {}", hasPasswordlessSudo);
-            return hasPasswordlessSudo;
-        } catch (IOException | InterruptedException e) {
-            log.debug("Failed to check passwordless sudo: {}", e.getMessage());
-            return false;
-        }
-    }
-    
-    private String runWslCommand(String command, boolean useSudo, int timeoutSeconds) {
-        try {
-            String fullCommand = useSudo ? "sudo " + command : command;
-            Process process = processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c", fullCommand);
-            byte[] output = readAllBytes(process.getInputStream());
-            process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
-            return withoutWslNotices(new String(output));
-        } catch (IOException | InterruptedException e) {
-            log.debug("WSL command failed: {}", e.getMessage());
-            return "";
-        }
+        return "yes".equals(runWslCommand("sudo -n dockerd --version >/dev/null 2>&1 && echo yes || echo no", 10));
     }
 
     private String wslDistro = null;
     
     /**
-     * @implNote {@code wsl -l} writes UTF-16 unless the environment variable WSL_UTF8 is 1.
+     * @implNote {@code wsl -l} writes UTF-16 when it is too old to know WSL_UTF8, which {@link ProcessStarter} sets.
      */
     private static String decodeWslList(byte[] output) {
         boolean isUtf16 = new String(output, StandardCharsets.ISO_8859_1).indexOf('\0') >= 0;
@@ -953,7 +895,7 @@ public class WindowsDockerProvider extends DockerProvider {
             Process process = processes.start("wsl", "-l", "-v");
             
             byte[] outputBytes = readAllBytes(process.getInputStream());
-            String output = decodeWslList(outputBytes);
+            String output = withoutWslNotices(decodeWslList(outputBytes));
             
             int exitCode = process.waitFor();
             log.debug("WSL -l -v exit code: {}, output: {}", exitCode, output.trim());
@@ -1016,7 +958,10 @@ public class WindowsDockerProvider extends DockerProvider {
             }
             
             return false;
-        } catch (IOException | InterruptedException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IOException e) {
             log.debug("WSL check failed with exception: {}", e.getMessage());
             return false;
         }
@@ -1052,21 +997,18 @@ public class WindowsDockerProvider extends DockerProvider {
     public void stop() {
         log.info("Stopping Docker daemon (instance: {})...", instanceId);
         
+        forgetExitHook();
         if (usingExistingDaemon) {
             synchronized (EXISTING_DAEMON_LOCK) {
                 closeForwarder();
-                existingDaemonSetup = false;
             }
             usingExistingDaemon = false;
             log.info("Stopped socat TCP forwarder");
             return;
         }
         
+        stopOwnWslDaemon();
         if (dockerProcess != null) {
-            if (usingWsl2 && wslDistro != null) {
-                stopWslDaemon();
-            }
-            
             dockerProcess.destroy();
             try {
                 dockerProcess.waitFor(10, TimeUnit.SECONDS);
@@ -1078,13 +1020,57 @@ public class WindowsDockerProvider extends DockerProvider {
         cleanupInstanceDirectory();
     }
 
+    private void stopOwnWslDaemon() {
+        evenIfInterrupted(() -> {
+            if (wslDaemon != null) {
+                stopWslDaemon();
+                wslDaemon = null;
+            }
+            if (wslDaemonGuard != null) {
+                wslDaemonGuard.end();
+                wslDaemonGuard = null;
+            }
+        });
+    }
+
+    /**
+     * @implNote The brackets keep the pattern from matching the command line that carries it.
+     */
+    private String endDaemonCommand() {
+        return "pkill -f 'dockerd.*127.0.0.1[:]" + dockerPort + "'";
+    }
+
     void stopWslDaemon() {
+        runWslCommandAsRoot(endDaemonCommand(), 5);
+        if (wslDaemon != null) {
+            wslDaemon.end();
+        }
+        runWslCommand("rm -rf ~/" + quoteForBash(getWslBaseDirectory() + "/instances/" + instanceId), 5);
+    }
+
+    private void stopWithTheProgram() {
+        if (exitHook == null) {
+            exitHook = new Thread(this::stop, "docker-java-stop-" + instanceId);
+            addExitHook(exitHook);
+        }
+    }
+
+    private void forgetExitHook() {
+        if (exitHook != null) {
+            removeExitHook(exitHook);
+            exitHook = null;
+        }
+    }
+
+    void addExitHook(Thread hook) {
+        Runtime.getRuntime().addShutdownHook(hook);
+    }
+
+    void removeExitHook(Thread hook) {
         try {
-            runWslCommandAsRoot("pkill -f 'dockerd.*" + dockerPort + "'", 5);
-            processes.start("wsl", "-d", wslDistro, "-e", "bash", "-c",
-                    "rm -rf ~/" + quoteForBash(getWslBaseDirectory() + "/instances/" + instanceId)).waitFor(5, TimeUnit.SECONDS);
-        } catch (IOException | InterruptedException e) {
-            log.warn("Failed to stop WSL2 Docker daemon: {}", e.getMessage());
+            Runtime.getRuntime().removeShutdownHook(hook);
+        } catch (IllegalStateException e) {
+            log.debug("The program ends already, its hooks stay");
         }
     }
 

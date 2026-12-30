@@ -2,6 +2,7 @@ package io.github.intisy.docker;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
@@ -13,6 +14,7 @@ import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -35,7 +37,8 @@ final class FakeSystem implements ProcessStarter {
     private final Map<String, Deque<String>> turns = new LinkedHashMap<>();
     private final List<String> longRunning = new ArrayList<>();
     private final List<String> commands = new ArrayList<>();
-    private final Map<String, Process> started = new LinkedHashMap<>();
+    private final List<String> unstartable = new ArrayList<>();
+    private final List<FakeProcess> started = new ArrayList<>();
 
     static FakeSystem windowsUserWithUbuntu() {
         return new FakeSystem()
@@ -43,13 +46,12 @@ final class FakeSystem implements ProcessStarter {
                 .answer("wsl -l -v", 0, "  NAME STATE VERSION\n* Ubuntu Running 2\n", StandardCharsets.UTF_16LE)
                 .answer("command -v dockerd", 0, "/usr/bin/dockerd")
                 .answer("whoami", 0, "alice")
-                .answer("/proc/net/unix", 0, "yes")
                 .answer("sudo -n dockerd --version", 0, "no")
                 .answer("sudo -n true", 0, "no");
     }
 
     FakeSystem answer(String fragment, int exitCode, String output) {
-        return answer(fragment, exitCode, output, Charset.defaultCharset());
+        return answer(fragment, exitCode, output, StandardCharsets.UTF_8);
     }
 
     private FakeSystem answer(String fragment, int exitCode, String output, Charset charset) {
@@ -63,7 +65,12 @@ final class FakeSystem implements ProcessStarter {
         return this;
     }
 
-    /** Makes the command run until it is destroyed. */
+    FakeSystem failsToStart(String fragment) {
+        unstartable.add(fragment);
+        return this;
+    }
+
+    /** Makes the command run until its input is closed or it is destroyed. */
     FakeSystem keepsRunning(String fragment) {
         longRunning.add(fragment);
         return this;
@@ -78,8 +85,21 @@ final class FakeSystem implements ProcessStarter {
     }
 
     List<String> runningCommands() {
-        return started.entrySet().stream().filter(entry -> entry.getValue().isAlive())
-                .map(Map.Entry::getKey).collect(Collectors.toList());
+        return started.stream().filter(Process::isAlive).map(process -> process.line).collect(Collectors.toList());
+    }
+
+    /** Closes what the program held open, as Windows does when the program is gone. */
+    void programDies() {
+        started.forEach(process -> process.running = false);
+    }
+
+    List<String> commandsCutShort() {
+        return started.stream().filter(process -> process.cutShort).map(process -> process.line).collect(Collectors.toList());
+    }
+
+    int unreadOutputOf(String fragment) {
+        return started.stream().filter(process -> process.line.contains(fragment))
+                .mapToInt(process -> process.output.available()).sum();
     }
 
     List<String> rootCommands() {
@@ -87,9 +107,12 @@ final class FakeSystem implements ProcessStarter {
     }
 
     @Override
-    public Process start(String... command) {
+    public Process start(String... command) throws IOException {
         String line = String.join(" ", command);
         commands.add(line);
+        if (unstartable.stream().anyMatch(line::contains)) {
+            throw new IOException("cannot start " + line);
+        }
         turns.forEach((fragment, outputs) -> {
             if (line.contains(fragment)) {
                 answer(fragment, 0, nextTurn(outputs));
@@ -100,29 +123,39 @@ final class FakeSystem implements ProcessStarter {
                 .map(Map.Entry::getValue)
                 .findFirst()
                 .orElse(new Answer(0, new byte[0]));
-        Process process = new FakeProcess(answer, longRunning.stream().anyMatch(line::contains));
-        started.put(line, process);
+        FakeProcess process = new FakeProcess(line, answer, longRunning.stream().anyMatch(line::contains));
+        started.add(process);
         return process;
     }
 
     private static final class FakeProcess extends Process {
+        private final String line;
         private final Answer answer;
+        private final ByteArrayInputStream output;
 
         private boolean running;
+        private boolean cutShort;
 
-        FakeProcess(Answer answer, boolean running) {
+        FakeProcess(String line, Answer answer, boolean running) {
+            this.line = line;
             this.answer = answer;
+            this.output = new ByteArrayInputStream(answer.output);
             this.running = running;
         }
 
         @Override
         public OutputStream getOutputStream() {
-            return new ByteArrayOutputStream();
+            return new ByteArrayOutputStream() {
+                @Override
+                public void close() {
+                    running = false;
+                }
+            };
         }
 
         @Override
         public InputStream getInputStream() {
-            return new ByteArrayInputStream(answer.output);
+            return output;
         }
 
         @Override
@@ -133,6 +166,15 @@ final class FakeSystem implements ProcessStarter {
         @Override
         public int waitFor() {
             return answer.exitCode;
+        }
+
+        @Override
+        public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+            if (Thread.interrupted()) {
+                cutShort = true;
+                throw new InterruptedException();
+            }
+            return true;
         }
 
         @Override
