@@ -11,7 +11,7 @@ repositories {
 }
 
 dependencies {
-    githubImplementation "intisy:docker-java:1.3.0:standalone"
+    githubImplementation "intisy:docker-java:1.4.0:standalone"
 }
 ```
 
@@ -62,22 +62,34 @@ To talk to a daemon that already runs, use `DockerClient.createDefault()` withou
 | Windows without administrator | runs Docker inside WSL2 and installs it there with the script from get.docker.com |
 | macOS | downloads Lima, creates an Ubuntu virtual machine and installs Docker in it |
 
-In WSL2 and on macOS the daemon listens on TCP without TLS and without a password.
+In WSL2 and on macOS the daemon listens on TCP without TLS and without a password. Whoever reaches the port controls
+Docker, which amounts to root in WSL or in the virtual machine.
 
 ## Consent to system changes
 
-On Windows the library may need to install Ubuntu, Docker or `socat` in WSL2, add a `sudo` rule that lets your WSL user
-run `dockerd` without a password, or enable a Windows feature. It does none of this without a yes:
+On Windows the library may need to do one of these, and does none of them without a yes:
 
-| `docker.auto.setup` | what happens |
+- install Ubuntu in WSL2, or enable a Windows feature, as administrator
+- install Docker in WSL2 as root
+- use the Docker already installed in WSL2: as root, start its service, install `socat` and open port 2375 on 127.0.0.1
+- add a `sudo` rule that lets your WSL user run `dockerd` without a password, which amounts to root for that user
+- install the NVIDIA Container Toolkit in WSL2 as root
+
+| `docker.allow.system.changes` | what happens |
 |---|---|
 | not set | the library asks on the console; without a console, or without an answer, it changes nothing |
-| `true` | it makes the changes without asking |
-| `false` | it never makes them |
+| `true` | it does all of the above without asking |
+| anything else | it does none of it |
 
 A program without a console, such as a service or a window application, therefore has to start with
-`-Ddocker.auto.setup=true`, or call `System.setProperty("docker.auto.setup", "true")` once its user agreed. Where a
-change is needed and nobody agreed, the call fails, and the message says what to set or what to run yourself.
+`-Ddocker.allow.system.changes=true`, or call `System.setProperty("docker.allow.system.changes", "true")` once its user
+agreed. Where a change is needed and nobody agreed, the call fails, and the message says what to set or what to run
+yourself.
+
+`-Ddocker.auto.setup=false` still means never, whatever else is set. `-Ddocker.auto.setup=true` is not a consent: it is
+the same as leaving it out.
+
+Once the `dockerd` rule exists, `start()` uses it without asking again.
 
 Version 1.3.0 and earlier took a missing answer as yes.
 
@@ -104,7 +116,8 @@ same way when you stop using the library.
 
 | setting | default | meaning |
 |---|---|---|
-| `-Ddocker.auto.setup` | not set | consent to system changes, see above |
+| `-Ddocker.allow.system.changes` | not set | `true` is consent to system changes, see above |
+| `-Ddocker.auto.setup` | not set | `false` forbids system changes, see above |
 | `-Ddocker.auto.update` | `true` | replace the downloaded binaries when a newer Docker exists (Linux, Windows) |
 | `-Ddocker.force.rootless` | `true` | `false` runs a normal daemon when the program runs as root on Linux |
 
