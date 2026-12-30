@@ -3,7 +3,9 @@ Install-Ubuntu
 Install-Docker
 Allow-Dockerd
 Keep-Running
+$service = 'active'
 foreach ($kind in 'forwarder', 'own-daemon', 'own-daemon', 'own-daemon') {
+    if ($kind -eq 'own-daemon' -and $service -eq 'active') { Stop-Docker; $service = 'inactive' }
     $setting = if ($kind -eq 'forwarder') { '-Ddocker.allow.system.changes=true' } else { '-Ddocker.auto.setup=false' }
     $pattern = if ($kind -eq 'forwarder') { 'socat' } else { 'data-root' }
     $method = if ($kind -eq 'forwarder') { 'isForwarderAnswering' } else { 'startOwnWslDaemon' }
@@ -17,6 +19,6 @@ foreach ($kind in 'forwarder', 'own-daemon', 'own-daemon', 'own-daemon') {
     Assert-NotSays 'Could not remove'
     $disk = RootScript 'ls -A /home/alice/.docker-java/instances 2>/dev/null; grep docker-java /proc/mounts'
     Assert "nothing is left on disk ($disk)" (-not $disk)
-    Assert 'the Docker service still runs' ((Service-State docker.service) -eq 'active')
+    Assert "the Docker service is still $service" ((Service-State docker.service) -eq $service)
 }
 Finish

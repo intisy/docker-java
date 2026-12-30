@@ -1,6 +1,7 @@
 . $PSScriptRoot\lib.ps1
 Install-Ubuntu
 Install-Docker
+Stop-Docker
 Allow-Dockerd
 RootScript "printf '[automount]\nenabled=false\n' >> /etc/wsl.conf"
 wsl --terminate Ubuntu-24.04 | Out-Null

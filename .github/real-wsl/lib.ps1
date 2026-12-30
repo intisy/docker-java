@@ -138,6 +138,7 @@ function Service-State([string]$unit) { "$(Root "systemctl is-active $unit")".Tr
 
 function Allow-Dockerd { RootScript "echo 'alice ALL=(ALL) NOPASSWD: /usr/bin/dockerd' > /etc/sudoers.d/dockerd; chmod 440 /etc/sudoers.d/dockerd" }
 
+function Stop-Docker { Root 'systemctl disable --now docker.service docker.socket 2>/dev/null'; Assert 'before: the installed Docker is stopped' (-not (Root 'pgrep -x dockerd')) }
 function Go([int]$step) { New-Item -ItemType File "$work\go$step" | Out-Null }
 function Own-Port { [regex]::Match($out, 'PROBE host tcp://localhost:(\d+)').Groups[1].Value }
 function Own-Folder { "$(Root 'ls -d /home/alice/.docker-java/instances/* 2>/dev/null')".Trim() }

@@ -2,6 +2,7 @@ param([string]$user, [string]$settings)
 . $PSScriptRoot\lib.ps1
 Install-Ubuntu $user
 Install-Docker
+Stop-Docker
 if ($settings) { Block-Port2375 }
 Run-Library refused $settings
 $command = [regex]::Match((Get-Content $work\refused.log -Raw), 'PROBE start failed: .* run (echo "#[^\r\n]*)').Groups[1].Value

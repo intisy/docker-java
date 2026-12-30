@@ -1,6 +1,7 @@
 . $PSScriptRoot\lib.ps1
 Install-Ubuntu
 Install-Docker
+Stop-Docker
 Allow-Dockerd
 Keep-Running
 function On-Disk { RootScript 'ls -A /home/alice/.docker-java/instances 2>&1; ls -d /tmp/docker-java-* 2>/dev/null; grep docker-java /proc/mounts; pgrep -af containerd-shim' }

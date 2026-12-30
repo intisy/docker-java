@@ -1,6 +1,7 @@
 . $PSScriptRoot\lib.ps1
 Install-Ubuntu
 Install-Docker
+Stop-Docker
 Allow-Dockerd
 Keep-Running
 function Own([string]$command) { "$(Root "docker -H tcp://127.0.0.1:$port $command 2>&1")".Trim() }

@@ -1,6 +1,7 @@
 . $PSScriptRoot\lib.ps1
 Install-Ubuntu
 Install-Docker
+Stop-Docker
 Allow-Dockerd
 "[wsl2]`r`nnotASetting=1" | Set-Content "$env:USERPROFILE\.wslconfig" -Encoding ascii
 $zeros = @{}

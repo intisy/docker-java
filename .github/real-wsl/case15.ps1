@@ -1,6 +1,7 @@
 . $PSScriptRoot\lib.ps1
 Install-Ubuntu
 Install-Docker
+Stop-Docker
 Allow-Dockerd
 Keep-Running
 $quiet = '-Ddocker.auto.setup=false'

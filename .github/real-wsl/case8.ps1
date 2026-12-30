@@ -3,7 +3,9 @@ Install-Ubuntu
 Install-Docker
 Allow-Dockerd
 Keep-Running
+$service = 'active'
 foreach ($kind in 'forwarder', 'own-daemon') {
+    if ($kind -eq 'own-daemon' -and $service -eq 'active') { Stop-Docker; $service = 'inactive' }
     $setting = if ($kind -eq 'forwarder') { '-Ddocker.allow.system.changes=true' } else { '-Ddocker.auto.setup=false' }
     $pattern = if ($kind -eq 'forwarder') { 'socat' } else { 'data-root' }
     Start-Library "kill-$kind" "-Dmode=hold $setting"
@@ -11,6 +13,6 @@ foreach ($kind in 'forwarder', 'own-daemon') {
     Assert-Running $kind $pattern
     Kill-Library
     Assert-NothingLeft
-    Assert 'the Docker service still runs' ((Service-State docker.service) -eq 'active')
+    Assert "the Docker service is still $service" ((Service-State docker.service) -eq $service)
 }
 Finish

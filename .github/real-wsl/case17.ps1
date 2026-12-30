@@ -7,6 +7,7 @@ if ($ending -eq 'live-restore') { RootScript @'
 mkdir -p /etc/docker; echo '{ "live-restore": true }' > /etc/docker/daemon.json; cat /etc/docker/daemon.json; systemctl restart docker
 '@ }
 Keep-Running
+Stop-Docker
 RootScript @'
 mkdir -p '/home/alice/my project/deep'; echo precious > '/home/alice/my project/work.txt'; echo deeper > '/home/alice/my project/deep/more.txt'
 chown -R alice: '/home/alice/my project'

@@ -7,7 +7,10 @@ foreach ($state in 'stopped', 'running') {
     Snapshot before
     Run-Library "service-$state" '-Ddocker.auto.setup=false'
     Snapshot after
-    Assert-Works own
+    if ($state -eq 'stopped') { Assert-Works own } else {
+        Assert-Says 'start failed: .*Set -Ddocker.allow.system.changes=true and remove -Ddocker.auto.setup=false'
+        Assert-NotSays 'Starting Docker daemon in WSL2'
+    }
     Assert-Says 'WARN .*Not using the Docker installed in WSL'
     Assert-Unchanged
 }
