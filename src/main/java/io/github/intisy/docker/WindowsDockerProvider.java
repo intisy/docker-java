@@ -1192,8 +1192,8 @@ public class WindowsDockerProvider extends DockerProvider {
      * it started leaves mounted on itself; it fails while anything is mounted below.
      *
      * @implNote Without double quotes, which a Java process on Windows does not pass on intact. The empty IFS
-     * and {@code set -f} keep the unquoted variables whole instead. {@code printf %b} decodes the octal
-     * escapes of the list, such as {@code \040} for a space.
+     * and {@code set -f} keep the unquoted variables whole instead. As a format, {@code printf} decodes the
+     * octal escapes of the list, such as {@code \040} for a space; {@code %b} would take a digit that follows.
      */
     private String removeUnlessInUse(String directory) {
         String isRunning = "pgrep -f " + daemonPattern() + " >/dev/null";
@@ -1203,7 +1203,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 + "set -f; IFS=; directory=" + quoteForBash(directory) + "; umount $directory/data 2>/dev/null; "
                 + "resolved=$(realpath -e -- $directory 2>/dev/null) || { " + keep + " its path cannot be resolved; exit; }; "
                 + "count=0; while IFS=' ' read -r device point rest || [ ${#device} -gt 0 ]; do "
-                + "count=$((count+1)); printf -v point %b $point/; "
+                + "count=$((count+1)); printf -v point ${point//%/%%}/; "
                 + "if [ ${point:0:${#resolved}+1} = $resolved/ ]; then " + keep + " this is mounted: $point; exit; fi; "
                 + "done 2>/dev/null </proc/self/mounts; "
                 + "if [ $count -eq 0 ]; then " + keep + " the mounts cannot be read; exit; fi; "
