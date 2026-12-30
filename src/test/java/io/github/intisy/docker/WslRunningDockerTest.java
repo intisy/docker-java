@@ -5,14 +5,15 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -70,7 +71,8 @@ public class WslRunningDockerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {SERVICE, "9 dockerd\nstatus 0", OWN + "\n" + SERVICE, "status 127", "status 3", ""})
+    @ValueSource(strings = {SERVICE, "9 dockerd\nstatus 0", OWN + "\n" + SERVICE, "status 3", "", "status 0",
+            "ActiveState=activating\nstatus 1", "Job=57\nActiveState=inactive\nstatus 1", "unknown\nstatus 1", "ActiveState=inactive"})
     @DisplayName("without consent no daemon starts beside a running Docker, or one that may run, and the error names the setting")
     void refusesWithoutConsent(String running) {
         FakeSystem system = system(running);
@@ -83,7 +85,8 @@ public class WslRunningDockerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"status 1", OWN})
+    @ValueSource(strings = {"status 1", OWN, "ActiveState=inactive\nstatus 1", "Job=0\nActiveState=failed\nstatus 1",
+            "ActiveState=inactive\n" + OWN})
     @DisplayName("a stopped Docker, or daemons of the library only, do not keep the own daemon from starting")
     void startsBesideStoppedDocker(String running) throws Exception {
         FakeSystem system = system(running);
@@ -91,7 +94,7 @@ public class WslRunningDockerTest {
         provider(system, NOBODY_ANSWERS).start();
 
         assertEquals("tcp://localhost:2500", provider.getDockerHost());
-        assertEquals(running.equals(OWN), system.commandsContaining("sudo -n dockerd -H").get(0).contains("--bip="));
+        assertEquals(running.endsWith(OWN), system.commandsContaining("sudo -n dockerd -H").get(0).contains("--bip="));
     }
 
     @Test
@@ -116,17 +119,65 @@ public class WslRunningDockerTest {
         assertFalse(message.contains("docker.allow.system.changes"), message);
     }
 
-    @Test
-    @DisplayName("with consent but with port 2375 taken the error says so")
-    void namesTakenPort() {
-        FakeSystem system = system(SERVICE);
+    @ParameterizedTest
+    @CsvSource({"AB:CD, true", "AB:CD, false", "unreadable, true", "unreadable, false"})
+    @DisplayName("the running Docker that listens on port 2375 itself is used without a change, with and without consent")
+    void usesDockerOnPort(String idBehindSocket, boolean agreed) throws Exception {
+        FakeSystem system = system(SERVICE).answer("/var/run/docker.sock ]", 0, idBehindSocket).answer("command -v socat", 0, "");
+        provider(system, agreed ? YES : NOBODY_ANSWERS).portTaken = true;
+        provider.infoOnForwardedPort = info("AB:CD");
+
+        String log = logOf(() -> provider.start());
+
+        assertEquals("tcp://localhost:2375", provider.getDockerHost());
+        assertEquals(1, Arrays.stream(log.split("\\R")).filter(line -> line.contains("my-pc") && line.contains("/var/lib/docker")).count(), log);
+        provider.start();
+        provider.stop();
+        assertNoOwnDaemon(system);
+        assertEquals(Collections.emptyList(), system.rootCommands());
+    }
+
+    private static String info(String id) {
+        return "{\"ID\":\"" + id + "\",\"Containers\":1,\"DockerRootDir\":\"/var/lib/docker\",\"Name\":\"my-pc\",\"ServerVersion\":\"29.0\"}";
+    }
+
+    @ParameterizedTest
+    @CsvSource({"'', AB:CD", "'{\"ID\":\"AB:CD\"}', AB:CD", "docker, EF:GH", "docker, ''"})
+    @DisplayName("with consent but with port 2375 taken by no Docker, or by another one, the error says so")
+    void namesTakenPort(String answer, String idBehindSocket) {
+        FakeSystem system = system(SERVICE).answer("/var/run/docker.sock ]", 0, idBehindSocket);
         provider(system, YES).portTaken = true;
+        provider.infoOnForwardedPort = answer.equals("docker") ? info("AB:CD") : answer;
 
         String message = assertThrows(RuntimeException.class, provider::start).getMessage();
 
         assertNoOwnDaemon(system);
         assertTrue(message.contains("port 2375 is taken") && message.contains("ss -tlnp"), message);
         assertFalse(message.contains("docker.allow.system.changes"), message);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("without pgrep the error names its package, and not to stop a Docker")
+    void namesMissingProcps(boolean agreed) {
+        FakeSystem system = system("ActiveState=inactive\nbash: line 1: pgrep: command not found\nstatus 127").answer("command -v socat", 0, "");
+
+        String message = failureOf(system, agreed ? YES : NOBODY_ANSWERS);
+
+        assertTrue(message.contains("procps"), message);
+        assertFalse(message.contains("systemctl"), message);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("the error names how to stop that Docker, rootless or not")
+    void namesHowToStop(boolean rootless) {
+        FakeSystem system = system("9 dockerd\nstatus 0").answer("pgrep -u 0 -x dockerd", 0, rootless ? "rootless" : "");
+
+        String message = failureOf(system, NOBODY_ANSWERS);
+
+        assertEquals(rootless, message.contains("systemctl --user stop docker"), message);
+        assertEquals(!rootless, message.contains("-u root -- systemctl stop docker.service docker.socket"), message);
     }
 
     @Test
@@ -166,18 +217,20 @@ public class WslRunningDockerTest {
     }
 
     private long networkWarnings(FakeSystem system, SetupConsent consent) {
+        String log = logOf(() -> provider(system, consent).start());
+        provider.stop();
+        return Arrays.stream(log.split("\\R")).filter(line -> line.contains("WARN") && line.contains("docker0")).count();
+    }
+
+    private static String logOf(Executable action) {
         PrintStream original = System.err;
         ByteArrayOutputStream log = new ByteArrayOutputStream();
         System.setErr(new PrintStream(log, true));
         try {
-            provider(system, consent).start();
-        } catch (Exception e) {
-            throw new AssertionError(e);
+            assertDoesNotThrow(action);
         } finally {
             System.setErr(original);
-            provider.stop();
         }
-        return Arrays.stream(log.toString().split("\\R")).filter(line -> line.contains("WARN") && line.contains("docker0"))
-                .collect(Collectors.toList()).size();
+        return log.toString();
     }
 }

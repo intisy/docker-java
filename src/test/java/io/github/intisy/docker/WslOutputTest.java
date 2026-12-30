@@ -129,7 +129,7 @@ public class WslOutputTest {
         assertFalse(system.commandsContaining("pgrep").isEmpty());
         for (String command : system.commandsContaining("pgrep")) {
             assertTrue(command.contains("pgrep -x dockerd") || command.contains("pgrep -a -x dockerd")
-                    || command.contains("pgrep -f '^dockerd "), command);
+                    || command.contains("pgrep -f '^dockerd ") || command.contains("pgrep -u 0 -x dockerd"), command);
         }
     }
 }

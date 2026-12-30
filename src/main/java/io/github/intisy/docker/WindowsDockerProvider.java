@@ -21,6 +21,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -65,10 +66,18 @@ public class WindowsDockerProvider extends DockerProvider {
     private static final int FIRST_OWN_PORT = FORWARDED_PORT + 1;
     private static final int OWN_PORTS = 999;
     private static final int PORT_ATTEMPTS = 5;
-    private static final String LIST_DOCKERDS = "pgrep -a -x dockerd; echo status $?";
-    private static final String NO_DOCKERD = "status 1";
-    private static final Pattern ONLY_OWN_DOCKERDS =
-            Pattern.compile("(\\d+ dockerd .* --data-root .+/instances/[^/]+/data .*\\n)+status 0");
+    /**
+     * The state comes first, so that a list that was cut short has no status at its end. While WSL boots,
+     * the service is only a queued job.
+     */
+    private static final String LIST_DOCKERDS = "if grep -qx systemd /proc/1/comm; then "
+            + "systemctl show -p ActiveState -p Job docker.service || echo unknown; fi; pgrep -a -x dockerd; echo status $?";
+    private static final Pattern NO_FOREIGN_DOCKERD = Pattern.compile("((ActiveState=(inactive|failed)|Job=0?)\\n)*"
+            + "(status 1|(\\d+ dockerd .* --data-root .+/instances/[^/]+/data .*\\n)+status 0)");
+    private static final String UNREADABLE = "unreadable";
+    private static final String INSTALLED_DOCKER_ID = "if [ -r /var/run/docker.sock ] && [ -w /var/run/docker.sock ]; then "
+            + "docker -H unix:///var/run/docker.sock info --format {{.ID}} 2>/dev/null; "
+            + "elif [ -S /var/run/docker.sock ]; then echo " + UNREADABLE + "; fi";
     private static final String KEPT = "because";
     /**
      * Runs socat until socat or the standard input ends, then kills it and the children that serve its
@@ -632,7 +641,7 @@ public class WindowsDockerProvider extends DockerProvider {
             stopWithTheProgram();
             usingExistingDaemon = tryConnectToExistingDaemon();
             if (!usingExistingDaemon) {
-                String dockerds = runWslCommand(LIST_DOCKERDS, 5);
+                String dockerds = runWslCommand(LIST_DOCKERDS, 10);
                 refuseBesideRunningDocker(dockerds);
                 if (forwarderProblem != null) {
                     log.info("Not using the Docker installed in WSL ({}): {}", wslDistro, forwarderProblem);
@@ -640,7 +649,7 @@ public class WindowsDockerProvider extends DockerProvider {
                 if (!isRestart) {
                     warnAboutSharedNetwork();
                 }
-                startOwnWslDaemon(!dockerds.equals(NO_DOCKERD));
+                startOwnWslDaemon(dockerds.endsWith("status 0"));
             }
             started = true;
         } finally {
@@ -658,8 +667,12 @@ public class WindowsDockerProvider extends DockerProvider {
      * rewrites both, which cuts the containers of the first off the network until it is restarted.
      */
     private void refuseBesideRunningDocker(String dockerds) {
-        if (dockerds.equals(NO_DOCKERD) || ONLY_OWN_DOCKERDS.matcher(dockerds).matches()) {
+        if (NO_FOREIGN_DOCKERD.matcher(dockerds).matches()) {
             return;
+        }
+        if (dockerds.endsWith("status 127")) {
+            throw new RuntimeException("Cannot start Docker: docker-java cannot tell whether a Docker runs in WSL (" + wslDistro
+                    + "), since pgrep is missing there. Install the package procps.");
         }
         String problem = "Cannot start Docker: a Docker runs in WSL (" + wslDistro + "), or docker-java cannot tell whether one does,"
                 + " and a daemon of its own beside it would cut the containers of that Docker off the network.";
@@ -667,7 +680,13 @@ public class WindowsDockerProvider extends DockerProvider {
             throw new RuntimeException(problem + " docker-java cannot use that Docker either: " + forwarderProblem);
         }
         throw new RuntimeException(SetupConsent.refusal(problem + " docker-java can use that Docker instead.",
-                "stop that Docker with 'wsl -d " + wslDistro + " -u root -- systemctl stop docker.service docker.socket'."));
+                "stop that Docker with " + howToStopRunningDocker()));
+    }
+
+    private String howToStopRunningDocker() {
+        boolean isRootless = !runWslCommand("pgrep -x dockerd >/dev/null && ! pgrep -u 0 -x dockerd >/dev/null && echo rootless", 5).isEmpty();
+        return "'wsl -d " + wslDistro + (isRootless ? " -- systemctl --user stop docker'."
+                : " -u root -- systemctl stop docker.service docker.socket'.");
     }
 
     private void warnAboutSharedNetwork() {
@@ -851,6 +870,10 @@ public class WindowsDockerProvider extends DockerProvider {
                 log.info("Using existing Docker daemon connection on port {}", dockerPort);
                 return true;
             }
+            if (isInstalledDockerOnPort()) {
+                dockerPort = FORWARDED_PORT;
+                return true;
+            }
             boolean socatInstalled = isSocatInstalled();
             if (!consent.isGiven(forwarderQuestion(socatInstalled))) {
                 forwarderProblem = null;
@@ -866,6 +889,30 @@ public class WindowsDockerProvider extends DockerProvider {
             }
             return false;
         }
+    }
+
+    /**
+     * A Docker can be set up to listen on the port itself, and then nothing has to be changed to use it.
+     */
+    private boolean isInstalledDockerOnPort() {
+        String info = readInfo(FORWARDED_PORT);
+        String id = textIn(info, "ID");
+        if (id.isEmpty() || textIn(info, "ServerVersion").isEmpty()) {
+            return false;
+        }
+        String installedId = runWslCommand(INSTALLED_DOCKER_ID, 10);
+        if (!installedId.equals(id) && !installedId.equals(UNREADABLE)) {
+            return false;
+        }
+        log.info("Using the Docker that listens on port {} itself: {}, version {}, data in {}{}", FORWARDED_PORT, textIn(info, "Name"),
+                textIn(info, "ServerVersion"), textIn(info, "DockerRootDir"), installedId.equals(id) ? ""
+                        : ". Whether it is the one installed in WSL (" + wslDistro + ") cannot be read without root");
+        return true;
+    }
+
+    private static String textIn(String json, String key) {
+        Matcher text = Pattern.compile("\"" + key + "\":\"([^\"]+)\"").matcher(json);
+        return text.find() ? text.group(1) : "";
     }
 
     private String forwarderQuestion(boolean socatInstalled) {
@@ -1136,7 +1183,6 @@ public class WindowsDockerProvider extends DockerProvider {
                 FORWARDER_USERS.remove(this);
                 if (FORWARDER_USERS.isEmpty()) {
                     closeForwarder();
-                    log.info("Stopped socat TCP forwarder");
                 }
             }
             usingExistingDaemon = false;
