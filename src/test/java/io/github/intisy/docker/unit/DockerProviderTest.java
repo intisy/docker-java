@@ -6,6 +6,9 @@ import io.github.intisy.docker.MacDockerProvider;
 import io.github.intisy.docker.WindowsDockerProvider;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -134,5 +137,22 @@ public class DockerProviderTest {
 
         assertDoesNotThrow(() -> provider.ensureNvidiaContainerToolkit(),
                 "ensureNvidiaContainerToolkit() should not throw when no GPU is available");
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", " ", "/", "/data", "..", "../x", "a/../../b", "a/..", "a\"b", "a\\b", "$HOME", "`id`", "a\nb"})
+    @DisplayName("a WSL base directory outside the home directory, or one no shell command can carry, is refused")
+    void testUnsafeWslBaseDirectoryIsRefused(String path) {
+        assertThrows(IllegalArgumentException.class, () -> DockerProvider.setWslBaseDirectory(path));
+        assertEquals(".docker-java", DockerProvider.getWslBaseDirectory());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {".my-docker", "a/b", "my data", "it's", "a..b"})
+    @DisplayName("an ordinary relative WSL base directory is accepted")
+    void testRelativeWslBaseDirectoryIsAccepted(String path) {
+        DockerProvider.setWslBaseDirectory(path);
+        assertEquals(path, DockerProvider.getWslBaseDirectory());
     }
 }

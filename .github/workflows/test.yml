@@ -9,7 +9,9 @@ jobs:
   test:
     uses: intisy/workflows/.github/workflows/test.yml@main
     with:
-      toolchains: none
+      runners: '["ubuntu-latest", "windows-latest"]'
+      gradle_test: ciTest
+      gradle_args: --no-daemon
 
   promote:
     needs: test

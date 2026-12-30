@@ -44,6 +44,14 @@ public class MacDockerProvider extends DockerProvider {
 
     private static final String LIMA_VM_PREFIX = "docker-java-";
 
+    static final String LISTEN_ON_TCP_COMMAND =
+            "sudo mkdir -p /etc/docker && " +
+            "echo '{\"hosts\": [\"unix:///var/run/docker.sock\", \"tcp://127.0.0.1:2375\"]}' | sudo tee /etc/docker/daemon.json && " +
+            "sudo mkdir -p /etc/systemd/system/docker.service.d && " +
+            "echo -e '[Service]\\nExecStart=\\nExecStart=/usr/bin/dockerd' | sudo tee /etc/systemd/system/docker.service.d/override.conf && " +
+            "sudo systemctl daemon-reload && " +
+            "sudo systemctl restart docker";
+
     private final String instanceId;
     private final String vmName;
 
@@ -261,7 +269,7 @@ public class MacDockerProvider extends DockerProvider {
         ensureDockerRunning();
     }
 
-    private String createLimaConfig() {
+    String createLimaConfig() {
         return String.format(
                 "# Lima VM configuration for docker-java\n" +
                 "# Instance: %s\n" +
@@ -280,7 +288,9 @@ public class MacDockerProvider extends DockerProvider {
                 "\n" +
                 "# Forward Docker port to host\n" +
                 "portForwards:\n" +
-                "  - guestPort: 2375\n" +
+                "  - guestIP: \"127.0.0.1\"\n" +
+                "    guestPort: 2375\n" +
+                "    hostIP: \"127.0.0.1\"\n" +
                 "    hostPort: %d\n" +
                 "\n" +
                 "# Provision script to install and configure Docker\n" +
@@ -299,7 +309,7 @@ public class MacDockerProvider extends DockerProvider {
                 "      mkdir -p /etc/docker\n" +
                 "      cat > /etc/docker/daemon.json << 'EOF'\n" +
                 "      {\n" +
-                "        \"hosts\": [\"unix:///var/run/docker.sock\", \"tcp://0.0.0.0:2375\"]\n" +
+                "        \"hosts\": [\"unix:///var/run/docker.sock\", \"tcp://127.0.0.1:2375\"]\n" +
                 "      }\n" +
                 "      EOF\n" +
                 "      \n" +
@@ -334,14 +344,7 @@ public class MacDockerProvider extends DockerProvider {
         String tcpCheck = runLimaShellCommand("ss -tlnp | grep 2375 || true");
         if (tcpCheck.trim().isEmpty()) {
             log.info("Configuring Docker to listen on TCP...");
-            runLimaShellCommand(
-                    "sudo mkdir -p /etc/docker && " +
-                    "echo '{\"hosts\": [\"unix:///var/run/docker.sock\", \"tcp://0.0.0.0:2375\"]}' | sudo tee /etc/docker/daemon.json && " +
-                    "sudo mkdir -p /etc/systemd/system/docker.service.d && " +
-                    "echo -e '[Service]\\nExecStart=\\nExecStart=/usr/bin/dockerd' | sudo tee /etc/systemd/system/docker.service.d/override.conf && " +
-                    "sudo systemctl daemon-reload && " +
-                    "sudo systemctl restart docker"
-            );
+            runLimaShellCommand(LISTEN_ON_TCP_COMMAND);
         }
     }
 

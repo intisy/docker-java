@@ -32,6 +32,11 @@ publishGithub {
     }
 }
 
+// The publish preset declares its publication without a component, which publishes a pom and no jar.
+plugins.withId("maven-publish") {
+    publishing.publications.withType(MavenPublication).configureEach { from components.java }
+}
+
 repositories {
     mavenLocal()
     mavenCentral()
@@ -40,7 +45,9 @@ repositories {
 dependencies {
     api "com.google.code.gson:gson:2.10.1"
     api "org.apache.commons:commons-compress:1.24.0"
-    api "com.kohlschutter.junixsocket:junixsocket-core:2.9.0"
+    // junixsocket-core is a pom without a jar, which Maven cannot resolve as an ordinary dependency.
+    api "com.kohlschutter.junixsocket:junixsocket-common:2.9.0"
+    api "com.kohlschutter.junixsocket:junixsocket-native-common:2.9.0"
     implementation "org.slf4j:slf4j-simple:2.0.7"
     testImplementation "org.junit.jupiter:junit-jupiter:5.10.1"
 }

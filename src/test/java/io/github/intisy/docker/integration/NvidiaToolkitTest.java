@@ -99,8 +99,8 @@ public class NvidiaToolkitTest {
             assertTrue(provider.isNvidiaContainerToolkitInstalled(),
                     "NVIDIA Container Toolkit should be installed after ensureNvidiaContainerToolkit()");
         } catch (IOException e) {
-            if (e.getMessage() != null && e.getMessage().contains("Passwordless sudo")) {
-                assumeTrue(false, "Skipping: Passwordless sudo not configured");
+            if (e.getMessage() != null && e.getMessage().contains("docker.allow.system.changes")) {
+                assumeTrue(false, "Skipping: nobody agreed to the installation");
             }
             fail("Failed to install NVIDIA Container Toolkit: " + e.getMessage());
         }

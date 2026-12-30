@@ -3,6 +3,8 @@ package io.github.intisy.docker;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.regex.Pattern;
 
 /**
  * Abstract base class for platform-specific Docker providers.
@@ -19,6 +21,7 @@ import java.nio.file.Paths;
 public abstract class DockerProvider {
     private static final Path DEFAULT_DOCKER_DIR = Paths.get(System.getProperty("user.home"), ".docker-java");
     private static final String DEFAULT_WSL_BASE = ".docker-java";
+    private static final Pattern UNSAFE_IN_WSL_COMMAND = Pattern.compile("[\\p{Cntrl}\"\\\\$`]");
     
     private static Path baseDirectory = DEFAULT_DOCKER_DIR;
     private static String wslBaseDirectory = DEFAULT_WSL_BASE;
@@ -56,12 +59,19 @@ public abstract class DockerProvider {
      * Example:
      * <pre>{@code
      * DockerProvider.setWslBaseDirectory(".my-docker-data");
-     * // Results in ~/. my-docker-data/ inside WSL2
+     * // Results in ~/.my-docker-data/ inside WSL2
      * }</pre>
      *
      * @param path The WSL base directory path (relative to home)
+     * @throws IllegalArgumentException if the path is empty, absolute or contains {@code ..}, or
+     *                                  contains a control character or one of {@code " $ `} and backslash
      */
     public static void setWslBaseDirectory(String path) {
+        if (path == null || path.trim().isEmpty() || path.startsWith("/") || Arrays.asList(path.split("/")).contains("..")
+                || UNSAFE_IN_WSL_COMMAND.matcher(path).find()) {
+            throw new IllegalArgumentException("The WSL base directory has to be a path below the home directory, "
+                    + "without '..', control characters, double quotes, backslashes, '$' and '`': " + path);
+        }
         wslBaseDirectory = path;
     }
     
