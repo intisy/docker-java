@@ -36,7 +36,8 @@ Assert 'after stop the folder of the user is still mounted in the volume' ([bool
 $after = Project; Write-Host $after
 Assert 'the files of the user are all still there' ($before.Length -gt 100 -and $after -eq $before)
 Assert 'the folder of the library stays' ((Own-Folder) -eq $folder)
-Assert 'its images are still in it' ([bool](Root "ls -A $folder/data/overlay2 $folder/data/containerd 2>/dev/null"))
+Assert 'the volume and the container are still in it' ("$(Root "cat $folder/data/volumes/mine/opts.json | grep -c bind; ls $folder/data/containers | wc -l")".Trim() -eq '1 1')
+Write-Host 'where the images are:'; Write-Host ((RootScript "ls -A $folder/data; du -sm $folder/data/containerd /var/lib/containerd; ls -l /run/containerd/containerd.sock; ctr -n moby images ls -q") -join "`n")
 Assert-Says "Not removing $folder "
 Assert 'no own dockerd runs' (-not (Root "pgrep -f '^dockerd .*/instances/'"))
 

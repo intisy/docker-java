@@ -9,12 +9,15 @@ function Read-Program([string]$name) { $script:log = "$work\$name.log"; Wait-For
 function Port-Of([string]$text) { [regex]::Match($text, 'PROBE host tcp://localhost:(\d+)').Groups[1].Value }
 function Containers([string]$port) { "$(Root "docker -H tcp://127.0.0.1:$port ps --format '{{.Names}}'")".Trim() }
 
+function Network { Write-Host ((RootScript 'ip -4 -br addr; ip route') -join "`n") }
+Network
 Write-Host '===== two programs that want one port, started one after the other'
 Start-Library first "-Dmode=hold -Dinstance=Aaaaaaaa $quiet"
 $first = Read-Program first
 $port = Port-Of $first
 Root "docker -H tcp://127.0.0.1:$port run -d --name survivor alpine sleep 3000" | Out-Null
 Assert 'before: the container of the first program runs' ((Containers $port) -eq 'survivor')
+Network
 Start-Library second "-Dmode=stop -Dinstance=BBaaaaaa $quiet"
 Wait-For ''
 $second = $out

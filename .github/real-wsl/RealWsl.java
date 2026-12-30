@@ -18,6 +18,13 @@ public class RealWsl {
         if (System.getProperty("instance") != null) {
             drawTheInstance(provider, System.getProperty("instance"));
         }
+        if (System.getProperty("subnet") != null) {
+            int id = 10000000;
+            while (18 + Math.abs(Integer.toString(id).hashCode() % 14) != Integer.getInteger("subnet")) {
+                id++;
+            }
+            drawTheInstance(provider, Integer.toString(id));
+        }
         if (mode.startsWith("interrupt")) {
             interruptOnceIn(System.getProperty("interruptIn"), Thread.currentThread());
         }
