@@ -21,7 +21,7 @@ jobs:
     uses: intisy/workflows/.github/workflows/test.yml@main
     with:
       ref: ${{ inputs.tag }}
-      java_version: '11'
+      java_version: '17'
       runners: '["ubuntu-latest", "macos-latest", "windows-latest"]'
       gradle_test: ciTest
       gradle_args: --no-daemon --info
@@ -36,7 +36,7 @@ jobs:
       # maven is not detectable here: the maven-publish plugin arrives through a remote preset
       # fetched at build time, so nothing in the checked-in build script names it.
       targets: 'github-gradle maven'
-      java_version: '8'
+      java_version: '17'
       publish_task: publishGithub
     secrets:
       envPAT: ${{ secrets.PAT }}
