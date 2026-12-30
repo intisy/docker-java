@@ -8,36 +8,29 @@ permissions:
   contents: read
 
 jobs:
-  probe:
+  case:
+    name: ${{ matrix.name }}
     runs-on: windows-2025
     timeout-minutes: 40
-    env:
-      WSL_UTF8: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 1 nothing set, script: case1.ps1 }
+          - { name: 2 forbidden with old rule, script: case2.ps1 }
+          - { name: 3 installed Docker, script: case3.ps1 }
+          - { name: 4 no Docker yes to all, script: case4.ps1 }
+          - { name: 5a manual command, script: manual.ps1 -user alice }
+          - { name: 5b manual command odd name, script: "manual.ps1 -user bob@corp.com -settings '-Ddocker.allow.system.changes=true'" }
+          - { name: 6 foreign rule, script: case6.ps1 }
+          - { name: 7 forwarding off, script: case7.ps1 }
     steps:
-      - name: Start WSL2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build
         shell: pwsh
-        run: |
-          wsl --version
-          wsl --install -d Ubuntu-24.04 --no-launch
-          "install exit $LASTEXITCODE"
-          wsl -l -v
-          wsl -d Ubuntu-24.04 -u root -e bash -c 'uname -a; id; ps -p 1 -o comm=; cat /etc/wsl.conf; ls -la /etc/sudoers.d; command -v socat docker cmp visudo'
-          "start exit $LASTEXITCODE"
-          wsl -l -v
-      - name: Loopback forwarding
+        run: $env:JAVA_HOME = $env:JAVA_HOME_17_X64; ./gradlew.bat shadowJar --no-daemon -q
+      - name: Case
         shell: pwsh
-        run: |
-          Start-Process wsl -ArgumentList '-d','Ubuntu-24.04','-u','root','-e','python3','-m','http.server','8123','--bind','127.0.0.1' -NoNewWindow
-          Start-Sleep 5
-          curl.exe -s -o NUL -w "windows to wsl loopback: %{http_code}\n" http://localhost:8123/
-          exit 0
-      - name: Without administrator rights
-        shell: pwsh
-        run: |
-          net session; "elevated: net session exit $LASTEXITCODE"
-          $script = "$env:RUNNER_TEMP\basic.cmd"
-          "net session > $env:RUNNER_TEMP\basic.log 2>&1`r`necho net session %errorlevel% >> $env:RUNNER_TEMP\basic.log`r`nwsl -l -v >> $env:RUNNER_TEMP\basic.log 2>&1`r`nwsl -d Ubuntu-24.04 -e whoami >> $env:RUNNER_TEMP\basic.log 2>&1" | Set-Content $script -Encoding ascii
-          runas /trustlevel:0x20000 "cmd /c $script"
-          Start-Sleep 20
-          Get-Content "$env:RUNNER_TEMP\basic.log"
-          exit 0
+        run: ./.github/real-wsl/${{ matrix.script }}
