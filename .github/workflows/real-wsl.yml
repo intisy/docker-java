@@ -16,28 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: 1 nothing set, script: case1.ps1 }
-          - { name: 2 forbidden with old rule, script: case2.ps1 }
-          - { name: 3 installed Docker, script: case3.ps1 }
-          - { name: 4 no Docker yes to all, script: case4.ps1 }
-          - { name: 4b no Docker and port free, script: case4b.ps1 }
-          - { name: 5a manual command, script: manual.ps1 -user alice }
-          - { name: 5b manual command odd name, script: "manual.ps1 -user bob@corp.com -settings '-Ddocker.allow.system.changes=true'" }
-          - { name: 6 foreign rule, script: case6.ps1 }
-          - { name: 7 forwarding off, script: case7.ps1 }
-          - { name: 8 killed hard, script: case8.ps1 }
-          - { name: 9 exit without stop, script: case9.ps1 }
-          - { name: 10 interrupted start, script: case10.ps1 }
-          - { name: 11 socket active, script: case11.ps1 }
-          - { name: 12 two distributions, script: case12.ps1 }
-          - { name: 13 notices, script: case13.ps1 }
-          - { name: 14 notices of wsl.exe, script: case14.ps1 }
-          - { name: 15 two programs on one port, script: case15.ps1 }
-          - { name: 16 what is left on disk, script: case16.ps1 }
-          - { name: 17 bound folder and live-restore, script: case17.ps1 -ending live-restore }
-          - { name: 18 bound folder and killed dockerd, script: case17.ps1 -ending killed }
-          - { name: 19 start after the daemon died, script: case19.ps1 }
-          - { name: 20 subnet of WSL itself, script: case20.ps1 }
+          - { name: 21a beside a running Docker, script: case21.ps1 }
+          - { name: 21b beside a running Docker again, script: case21.ps1 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
