@@ -1,5 +1,8 @@
 package io.github.intisy.docker;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -21,7 +24,6 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -911,8 +913,12 @@ public class WindowsDockerProvider extends DockerProvider {
     }
 
     private static String textIn(String json, String key) {
-        Matcher text = Pattern.compile("\"" + key + "\":\"([^\"]+)\"").matcher(json);
-        return text.find() ? text.group(1) : "";
+        try {
+            JsonObject object = new Gson().fromJson(json, JsonObject.class);
+            return object != null && object.has(key) ? object.get(key).getAsString() : "";
+        } catch (JsonParseException | IllegalStateException | UnsupportedOperationException e) {
+            return "";
+        }
     }
 
     private String forwarderQuestion(boolean socatInstalled) {
