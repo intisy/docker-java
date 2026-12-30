@@ -40,6 +40,8 @@ Assert 'its images are still in it' ([bool](Root "ls -A $folder/data/overlay2 $f
 Assert-Says "Not removing $folder "
 Assert 'no own dockerd runs' (-not (Root "pgrep -f '^dockerd .*/instances/'"))
 
+Write-Host 'other processes left:'; Write-Host ((RootScript "ps -eo pid,args | grep -- '$folder' | grep -v grep | cut -c1-200") -join "`n")
+
 Write-Host '===== the way CONTENT.md gives: wsl --shutdown, then rm'
 wsl --shutdown; Start-Sleep 10
 Assert 'nothing is mounted any more' (-not (Mounts))
