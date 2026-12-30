@@ -15,6 +15,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -33,6 +35,7 @@ final class FakeSystem implements ProcessStarter {
         }
     }
 
+    private boolean daemonsIgnoreSignals;
     private final Map<String, Answer> answers = new LinkedHashMap<>();
     private final Map<String, Deque<String>> turns = new LinkedHashMap<>();
     private final List<String> longRunning = new ArrayList<>();
@@ -113,6 +116,7 @@ final class FakeSystem implements ProcessStarter {
         if (unstartable.stream().anyMatch(line::contains)) {
             throw new IOException("cannot start " + line);
         }
+        killMatchingDaemons(line);
         turns.forEach((fragment, outputs) -> {
             if (line.contains(fragment)) {
                 answer(fragment, 0, nextTurn(outputs));
@@ -128,11 +132,36 @@ final class FakeSystem implements ProcessStarter {
         return process;
     }
 
+    FakeSystem daemonsIgnoreSignals() {
+        daemonsIgnoreSignals = true;
+        return this;
+    }
+
+    /** Does what {@code pkill -f} does in WSL to the dockerd behind a command that still runs. */
+    private void killMatchingDaemons(String line) {
+        Matcher pkill = Pattern.compile("-c (?!trap).*pkill -f '([^']*)'").matcher(line);
+        if (pkill.find() && !daemonsIgnoreSignals) {
+            started.stream().filter(process -> Pattern.compile(pkill.group(1)).matcher(process.dockerdCommandLine()).find())
+                    .forEach(process -> process.running = false);
+        }
+    }
+
+    String inputOf(String fragment) {
+        return started.stream().filter(process -> process.line.contains(fragment))
+                .map(process -> process.input.toString()).collect(Collectors.joining());
+    }
+
     private static final class FakeProcess extends Process {
         private final String line;
         private final Answer answer;
         private final ByteArrayInputStream output;
 
+        private final ByteArrayOutputStream input = new ByteArrayOutputStream() {
+            @Override
+            public void close() {
+                running = false;
+            }
+        };
         private boolean running;
         private boolean cutShort;
 
@@ -143,14 +172,14 @@ final class FakeSystem implements ProcessStarter {
             this.running = running;
         }
 
+        String dockerdCommandLine() {
+            int start = line.indexOf("dockerd -H");
+            return start < 0 ? "" : line.substring(start).replace("'", "");
+        }
+
         @Override
         public OutputStream getOutputStream() {
-            return new ByteArrayOutputStream() {
-                @Override
-                public void close() {
-                    running = false;
-                }
-            };
+            return input;
         }
 
         @Override

@@ -70,12 +70,17 @@ longer through the address of WSL.
 WSL2 passes the port on to Windows through `localhostForwarding`, which is on by default. If you switched it off in
 `%UserProfile%\.wslconfig`, set `localhostForwarding=true` below `[wsl2]` and run `wsl --shutdown`.
 
-Both the library's own daemon in WSL2 and the port to the Docker already installed there last as long as your program:
+Since version 1.4.0, both the library's own daemon in WSL2 and the port to the Docker already installed there end with
+your program. Up to 1.3.0 the daemon kept running after a program that did not call `stop()`:
 
-- `stop()` ends them, and so does a normal end of the program that forgot to call it.
-- If the program crashes or is killed, its connection into WSL closes, and WSL ends them within seconds. The directory
-  of the library's own daemon below `~/.docker-java/instances` in WSL then stays, with its images.
+- `stop()` ends them, and so does a normal end of the program that forgot to call it. The directory of the library's own
+  daemon below `~/.docker-java/instances` in WSL is removed too, with its images, containers and volumes.
+- If the program crashes or is killed, its connection into WSL closes, and WSL ends them within seconds. That directory
+  then stays. Most of it belongs to root, so remove it with `sudo rm -rf ~/.docker-java/instances/<id>` inside WSL.
 - The Docker service that was already installed in WSL keeps running in every case.
+
+The library's own daemon takes a free port from 2376 to 3374, another one when a different program was faster, so ask
+`getDockerHost()` for it after `start()`. A second `start()` while Docker runs does nothing.
 
 ## Consent to system changes
 
