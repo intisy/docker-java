@@ -32,6 +32,8 @@ jobs:
           - { name: 12 two distributions, script: case12.ps1 }
           - { name: 13 notices, script: case13.ps1 }
           - { name: 14 notices of wsl.exe, script: case14.ps1 }
+          - { name: 15 two programs on one port, script: case15.ps1 }
+          - { name: 16 what is left on disk, script: case16.ps1 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

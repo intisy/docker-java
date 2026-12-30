@@ -107,7 +107,7 @@ function Assert-Unchanged { $r = Compare-Snapshots before after; Write-Host ($r 
 function Keep-Running { $script:keeper = Start-Process wsl -ArgumentList '-d', 'Ubuntu-24.04', '-u', 'root', '-e', 'sleep', '3000' -PassThru -WindowStyle Hidden; Start-Sleep 3 }
 
 function Leftovers {
-    $wsl = RootScript 'ss -tlnpH | grep -E ":(2[3-9]|3[0-3])[0-9][0-9] "; pgrep -a -x socat; pgrep -af "data-root|cat >/dev/null"'
+    $wsl = RootScript 'ss -tlnpH | grep -E ":(2[3-9]|3[0-3])[0-9][0-9] "; pgrep -a -x socat; pgrep -af "data-root|cat >/dev/null|read -r"'
     $windows = Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -ge 2375 -and $_.LocalPort -le 3374 } | ForEach-Object { "windows listens $($_.LocalAddress):$($_.LocalPort)" }
     $processes = Get-CimInstance Win32_Process -Filter "Name='wsl.exe'" | Where-Object { $_.CommandLine -notmatch 'sleep"? 3000' } | ForEach-Object { "wsl.exe $($_.ProcessId) $($_.CommandLine)" }
     @($wsl) + @($windows) + @($processes) | Where-Object { $_ }

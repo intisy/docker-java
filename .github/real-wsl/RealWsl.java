@@ -2,6 +2,8 @@ import io.github.intisy.docker.DockerClient;
 import io.github.intisy.docker.DockerProvider;
 
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -12,8 +14,14 @@ public class RealWsl {
         System.out.println("PROBE console=" + (System.console() != null));
         System.out.println("PROBE pid " + ProcessHandle.current().pid());
         DockerProvider provider = DockerProvider.get();
+        if (System.getProperty("instance") != null) {
+            drawTheInstance(provider, System.getProperty("instance"));
+        }
         if (mode.startsWith("interrupt")) {
             interruptOnceIn(System.getProperty("interruptIn"), Thread.currentThread());
+        }
+        if (mode.equals("halt")) {
+            haltOnceIn("isOwnDaemonAnswering", Long.getLong("haltAfter"), Thread.currentThread());
         }
         try {
             provider.start();
@@ -29,6 +37,17 @@ public class RealWsl {
         }
         System.out.println("PROBE host " + provider.getDockerHost());
         useDocker(provider.getClient());
+        if (Boolean.getBoolean("twice")) {
+            String host = provider.getDockerHost();
+            provider.start();
+            provider.getClient().version().exec();
+            System.out.println("PROBE second start " + (host.equals(provider.getDockerHost()) ? "did nothing" : "moved to " + provider.getDockerHost()));
+        }
+        if (mode.equals("stop-busy")) {
+            String id = provider.getClient().createContainer("alpine:latest").withCmd("sleep", "3000").exec().getId();
+            provider.getClient().startContainer(id).exec();
+            System.out.println("PROBE stops with a running container");
+        }
         if (mode.equals("hold")) {
             System.out.println("PROBE ready");
             Thread.sleep(600000);
@@ -58,6 +77,35 @@ public class RealWsl {
         client.waitContainer(id).exec();
         System.out.println("PROBE container said: " + client.logs(id).withStdout(true).exec().trim());
         client.removeContainer(id).exec();
+    }
+
+    /** The library draws its id at random; an equal port is forced by overwriting the drawn id with one of equal hash. */
+    private static void drawTheInstance(DockerProvider provider, String id) throws Exception {
+        Field instanceId = provider.getClass().getDeclaredField("instanceId");
+        instanceId.setAccessible(true);
+        instanceId.set(provider, id);
+        Method preferredPort = provider.getClass().getDeclaredMethod("preferredPort");
+        preferredPort.setAccessible(true);
+        System.out.println("PROBE wants " + preferredPort.invoke(provider));
+    }
+
+    /** Ends the program as a hard kill does, without any exit hook. */
+    private static void haltOnceIn(String method, long after, Thread starter) {
+        Thread watcher = new Thread(() -> {
+            while (Arrays.stream(starter.getStackTrace()).noneMatch(frame -> frame.getMethodName().equals(method))) {
+                Thread.onSpinWait();
+            }
+            try {
+                Thread.sleep(after);
+            } catch (InterruptedException e) {
+                return;
+            }
+            System.out.println("PROBE halts");
+            System.out.flush();
+            Runtime.getRuntime().halt(1);
+        });
+        watcher.setDaemon(true);
+        watcher.start();
     }
 
     private static void interruptOnceIn(String method, Thread starter) {
