@@ -27,6 +27,8 @@ public class RealWsl {
             client.waitContainer(id).exec();
             System.out.println("PROBE container said: " + client.logs(id).withStdout(true).exec().trim());
             client.removeContainer(id).exec();
+            Thread.sleep(60000);
+            System.out.println("PROBE version after an idle minute " + client.version().exec().getVersion());
         } catch (Exception e) {
             System.out.println("PROBE client failed: " + e);
             e.printStackTrace(System.out);

@@ -20,14 +20,17 @@ jobs:
           - { name: 2 forbidden with old rule, script: case2.ps1 }
           - { name: 3 installed Docker, script: case3.ps1 }
           - { name: 4 no Docker yes to all, script: case4.ps1 }
+          - { name: 4b no Docker and port free, script: case4b.ps1 }
           - { name: 5a manual command, script: manual.ps1 -user alice }
           - { name: 5b manual command odd name, script: "manual.ps1 -user bob@corp.com -settings '-Ddocker.allow.system.changes=true'" }
           - { name: 6 foreign rule, script: case6.ps1 }
           - { name: 7 forwarding off, script: case7.ps1 }
+          - { name: 8 forwarder of the last release, script: case8.ps1 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Build
         shell: pwsh
         run: $env:JAVA_HOME = $env:JAVA_HOME_17_X64; ./gradlew.bat shadowJar --no-daemon -q

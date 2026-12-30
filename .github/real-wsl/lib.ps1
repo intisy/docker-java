@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Continue'
 $here = $PSScriptRoot
 $work = $env:RUNNER_TEMP
 $java = "$env:JAVA_HOME_17_X64\bin\java.exe"
-$jar = "$env:GITHUB_WORKSPACE\build\libs\docker-java-standalone.jar"
+$jar = if ($env:LIBRARY_JAR) { $env:LIBRARY_JAR } else { "$env:GITHUB_WORKSPACE\build\libs\docker-java-standalone.jar" }
 $env:WSL_UTF8 = $null
 
 function Root([string]$command) { wsl -d Ubuntu-24.04 -u root -e bash -c $command }
