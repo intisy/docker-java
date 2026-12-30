@@ -49,8 +49,10 @@ public final class WindowsElevation {
     }
 
     /**
-     * Runs a PowerShell script in an elevated process, opening the Windows
-     * elevation (UAC) dialog when the current process is not elevated.
+     * Runs a PowerShell script in an elevated process. Windows decides whether its elevation
+     * (UAC) dialog opens: it does not when the current process is already elevated, or where
+     * the system elevates silently. This method asks for no consent and reads no setting of
+     * this library, so the caller has to have the user's agreement to what the script does.
      * Blocks until the elevated process exits and returns its exit code.
      *
      * The script travels as {@code -EncodedCommand} (Base64 UTF-16LE), so no quoting

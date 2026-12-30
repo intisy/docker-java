@@ -5,6 +5,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * Checks and enables Windows optional features (Hyper-V, Containers, ...)
@@ -13,8 +14,9 @@ import java.util.concurrent.TimeUnit;
  * Without consent, or when the dialog is declined or unavailable, the exact
  * one-time command an operator must run in an elevated shell is printed and thrown.
  *
- * <p>{@code -Ddocker.auto.setup=true} is consent and {@code false} is refusal. When it
- * is unset the user is asked on the console, and without a console nothing is changed.</p>
+ * <p>{@code -Ddocker.allow.system.changes=true} is consent. When it is unset the user is
+ * asked on the console, and without a console nothing is changed.
+ * {@code -Ddocker.auto.setup=false} always refuses.</p>
  *
  * @author Finn Birich
  */
@@ -34,6 +36,8 @@ public final class WindowsFeatures {
     private static final long QUERY_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
     private static final long ENABLE_TIMEOUT_MILLIS = TimeUnit.MINUTES.toMillis(15);
 
+    private static final Pattern FEATURE_NAME = Pattern.compile("[A-Za-z0-9-]+");
+
     private WindowsFeatures() {
     }
 
@@ -47,7 +51,8 @@ public final class WindowsFeatures {
         return isEnabled(featureName, ProcessStarter.SYSTEM);
     }
 
-    private static boolean isEnabled(String featureName, ProcessStarter processes) {
+    static boolean isEnabled(String featureName, ProcessStarter processes) {
+        requireFeatureName(featureName);
         try {
             ProcessRunner.Result result = ProcessRunner.run(processes, QUERY_TIMEOUT_MILLIS,
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", queryStateScript(featureName));
@@ -94,7 +99,8 @@ public final class WindowsFeatures {
      * Throws a RuntimeException with a clear message when the feature was enabled
      * but Windows requires a reboot before it becomes usable.
      *
-     * @param featureName    the Windows optional feature name, e.g. {@link #HYPER_V}
+     * @param featureName    the Windows optional feature name, e.g. {@link #HYPER_V}; letters,
+     *                       digits and hyphens only
      * @param witnessService optional service name proving the feature is already
      *                       enabled without elevation, e.g. {@link #HYPER_V_WITNESS_SERVICE};
      *                       may be null
@@ -105,6 +111,7 @@ public final class WindowsFeatures {
 
     static void ensureEnabled(String featureName, String witnessService, ProcessStarter processes,
                               SetupConsent consent) throws IOException {
+        requireFeatureName(featureName);
         if (WindowsElevation.isAdministrator(processes)) {
             if (isEnabled(featureName, processes)) {
                 log.debug("Windows feature {} is already enabled", featureName);
@@ -123,6 +130,12 @@ public final class WindowsFeatures {
             requireConsent(featureName, consent);
             log.info("Windows feature {} requires elevation. Opening the Windows elevation prompt...", featureName);
             handleEnableExit(featureName, WindowsElevation.runElevated(enableScript(featureName), processes));
+        }
+    }
+
+    private static void requireFeatureName(String featureName) {
+        if (!FEATURE_NAME.matcher(featureName).matches()) {
+            throw new IllegalArgumentException("Not a Windows feature name (letters, digits and hyphens): " + featureName);
         }
     }
 

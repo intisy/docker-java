@@ -5,17 +5,20 @@ import org.slf4j.LoggerFactory;
 
 import java.io.Console;
 import java.io.IOException;
+import java.util.function.Function;
 
 /**
- * Decides whether the library may change the system. The system property {@value #PROPERTY} decides
- * when it is set: {@code true} is consent, any other value is refusal. When it is unset the user is
- * asked on the console, and no console or no answer is refusal.
+ * Decides whether the library may change the system. {@value #ALLOW}{@code =true} is consent and any
+ * other value of it is refusal. When it is unset the user is asked on the console, and no console or
+ * no answer is refusal. {@value #ASK} can only refuse: {@code false} wins over everything else, and
+ * {@code true} is the same as leaving it unset.
  *
  * @author Finn Birich
  */
 final class SetupConsent {
 
-    static final String PROPERTY = "docker.auto.setup";
+    static final String ALLOW = "docker.allow.system.changes";
+    static final String ASK = "docker.auto.setup";
 
     private static final Logger log = LoggerFactory.getLogger(SetupConsent.class);
 
@@ -35,9 +38,12 @@ final class SetupConsent {
     }
 
     boolean isGiven(String action) {
-        String setting = System.getProperty(PROPERTY);
-        if (setting != null) {
-            return "true".equalsIgnoreCase(setting.trim());
+        if (isForbidden()) {
+            return false;
+        }
+        String allowed = System.getProperty(ALLOW);
+        if (allowed != null) {
+            return isTrue(allowed);
         }
         try {
             return isYes(terminal.ask(question(action)));
@@ -49,7 +55,17 @@ final class SetupConsent {
 
     static String refusal(String problem, String manualSteps) {
         return problem + " This changes your system, and nobody agreed to it."
-                + " Set -D" + PROPERTY + "=true to let docker-java do it, or do it yourself: " + manualSteps;
+                + " Set -D" + ALLOW + "=true" + (isForbidden() ? " and remove -D" + ASK + "=" + System.getProperty(ASK) : "")
+                + " to let docker-java do it, or do it yourself: " + manualSteps;
+    }
+
+    private static boolean isForbidden() {
+        String asking = System.getProperty(ASK);
+        return asking != null && !isTrue(asking);
+    }
+
+    private static boolean isTrue(String setting) {
+        return "true".equalsIgnoreCase(setting.trim());
     }
 
     private static String question(String action) {
@@ -66,16 +82,20 @@ final class SetupConsent {
 
     private static String askOnConsole(String question) {
         Console console = System.console();
-        return console != null && isTerminal(console) ? console.readLine("%s", question) : null;
+        return ask(Console.class, console, terminal -> terminal.readLine("%s", question));
+    }
+
+    static <T> String ask(Class<T> type, T console, Function<T, String> readLine) {
+        return console != null && isTerminal(type, console) ? readLine.apply(console) : null;
     }
 
     /**
      * @implNote From Java 22 on {@link System#console()} may return a console over redirected streams,
      * and only {@code Console.isTerminal()}, new in that version, tells the two apart.
      */
-    private static boolean isTerminal(Console console) {
+    private static <T> boolean isTerminal(Class<T> type, T console) {
         try {
-            return (Boolean) Console.class.getMethod("isTerminal").invoke(console);
+            return (Boolean) type.getMethod("isTerminal").invoke(console);
         } catch (NoSuchMethodException e) {
             return true;
         } catch (ReflectiveOperationException e) {

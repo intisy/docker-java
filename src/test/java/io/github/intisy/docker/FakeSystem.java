@@ -6,7 +6,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +32,7 @@ final class FakeSystem implements ProcessStarter {
     }
 
     private final Map<String, Answer> answers = new LinkedHashMap<>();
+    private final Map<String, Deque<String>> turns = new LinkedHashMap<>();
     private final List<String> commands = new ArrayList<>();
 
     static FakeSystem windowsUserWithUbuntu() {
@@ -51,6 +55,16 @@ final class FakeSystem implements ProcessStarter {
         return this;
     }
 
+    /** Gives each answer once and repeats the last one. */
+    FakeSystem answersInTurn(String fragment, String... outputs) {
+        turns.put(fragment, new ArrayDeque<>(Arrays.asList(outputs)));
+        return this;
+    }
+
+    private String nextTurn(Deque<String> outputs) {
+        return outputs.size() > 1 ? outputs.poll() : outputs.peek();
+    }
+
     List<String> commandsContaining(String fragment) {
         return commands.stream().filter(command -> command.contains(fragment)).collect(Collectors.toList());
     }
@@ -63,6 +77,11 @@ final class FakeSystem implements ProcessStarter {
     public Process start(String... command) {
         String line = String.join(" ", command);
         commands.add(line);
+        turns.forEach((fragment, outputs) -> {
+            if (line.contains(fragment)) {
+                answer(fragment, 0, nextTurn(outputs));
+            }
+        });
         Answer answer = answers.entrySet().stream()
                 .filter(entry -> line.contains(entry.getKey()))
                 .map(Map.Entry::getValue)
