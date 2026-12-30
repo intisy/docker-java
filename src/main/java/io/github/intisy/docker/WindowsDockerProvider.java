@@ -35,6 +35,9 @@ import static io.github.intisy.docker.IOUtils.readAllBytes;
  *   <li>{@code -Ddocker.auto.setup=false} - never, whatever else is set; the exception says what to
  *       run instead</li>
  * </ul>
+ * Two things run as root in WSL without a question, whatever is set: {@link #start()} runs dockerd through
+ * a sudo rule that already allows it without a password, and {@link #stop()} ends the dockerd this
+ * provider started with {@code pkill} as root.
  *
  * @author Finn Birich
  */
@@ -45,9 +48,10 @@ public class WindowsDockerProvider extends DockerProvider {
     private static final Path DOCKER_PATH = DOCKER_DIR.resolve("docker/dockerd.exe");
     private static final Path DOCKER_VERSION_FILE = DOCKER_DIR.resolve(".docker-version");
     private static final String DOCKERD_SUDO_RULE_FILE = "/etc/sudoers.d/dockerd";
-    /** Names the user by number, which sudo takes for every user name. */
+    private static final String MANUAL_SUDO_RULE_FILE = "/etc/sudoers.d/docker-java-dockerd";
+    /** Names the user by number, which sudo takes for every user name, and touches no file but its own. */
     private static final String DOCKERD_SUDO_RULE_COMMAND =
-            "echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee -a " + DOCKERD_SUDO_RULE_FILE;
+            "echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\" | sudo tee " + MANUAL_SUDO_RULE_FILE;
     private static final String DOCKER_INSTALL_COMMANDS =
             "'curl -fsSL https://get.docker.com | sh' and 'sudo usermod -aG docker $USER'";
     private static final int FORWARDED_PORT = 2375;
@@ -711,7 +715,7 @@ public class WindowsDockerProvider extends DockerProvider {
         log.error("");
         log.error("  # Allow passwordless sudo for dockerd");
         log.error("  {}", DOCKERD_SUDO_RULE_COMMAND);
-        log.error("  sudo chmod 440 {}", DOCKERD_SUDO_RULE_FILE);
+        log.error("  sudo chmod 440 {}", MANUAL_SUDO_RULE_FILE);
         log.error("");
     }
     
@@ -731,7 +735,9 @@ public class WindowsDockerProvider extends DockerProvider {
                 boolean serviceRuns = isDockerSocketPresent();
                 boolean socatInstalled = isSocatInstalled();
                 if (!consent.isGiven(forwarderQuestion(serviceRuns, socatInstalled))) {
-                    log.info("Not using the Docker daemon installed in WSL2, will use isolated daemon");
+                    log.warn("Not using the Docker installed in WSL ({}), since nobody agreed to it. A separate daemon is used,"
+                            + " in which that Docker's images and containers are not visible. {} to use it.",
+                            wslDistro, SetupConsent.howToAllow());
                     return false;
                 }
                 if ((serviceRuns || startDockerService()) && (socatInstalled || installSocat()) && openForwarder()) {

@@ -55,8 +55,12 @@ final class SetupConsent {
 
     static String refusal(String problem, String manualSteps) {
         return problem + " This changes your system, and nobody agreed to it."
-                + " Set -D" + ALLOW + "=true" + (isForbidden() ? " and remove -D" + ASK + "=" + System.getProperty(ASK) : "")
-                + " to let docker-java do it, or do it yourself: " + manualSteps;
+                + " " + howToAllow() + " to let docker-java do it, or do it yourself: " + manualSteps;
+    }
+
+    static String howToAllow() {
+        return "Set -D" + ALLOW + "=true"
+                + (isForbidden() ? " and remove -D" + ASK + "=" + System.getProperty(ASK) : "");
     }
 
     private static boolean isForbidden() {

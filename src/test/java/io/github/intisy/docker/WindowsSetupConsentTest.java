@@ -8,11 +8,14 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -192,6 +195,39 @@ public class WindowsSetupConsentTest {
         assertTrue(questions.get(0).contains("installs the socat package"), questions.get(0));
         assertTrue(questions.get(0).contains("starts the Docker service"), questions.get(0));
         assertTrue(questions.get(0).contains("as root inside WSL"), questions.get(0));
+        assertTrue(questions.get(0).contains("ends a socat forwarder that is already on port 2375"), questions.get(0));
+    }
+
+    private static String warningsOf(Runnable action) {
+        PrintStream original = System.err;
+        ByteArrayOutputStream log = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(log, true));
+        try {
+            action.run();
+        } finally {
+            System.setErr(original);
+        }
+        return Arrays.stream(log.toString().split("\\R")).filter(line -> line.contains("WARN")).collect(Collectors.joining("\n"));
+    }
+
+    @Test
+    @DisplayName("leaving the Docker in WSL aside is a warning that says what is missing and what to set")
+    void unusedDockerIsAWarning() {
+        String warnings = warningsOf(() -> startFails(dockerRunningInWsl(), NOBODY_ANSWERS));
+
+        assertTrue(warnings.contains("images and containers are not visible"), warnings);
+        assertTrue(warnings.contains("-Ddocker.allow.system.changes=true"), warnings);
+        assertFalse(warnings.contains("docker.auto.setup"), warnings);
+    }
+
+    @Test
+    @DisplayName("the warning names docker.auto.setup=false when that forbids it")
+    void warningNamesTheForbiddingSetting() {
+        System.setProperty("docker.auto.setup", "false");
+
+        String warnings = warningsOf(() -> startFails(dockerRunningInWsl(), YES));
+
+        assertTrue(warnings.contains("-Ddocker.allow.system.changes=true and remove -Ddocker.auto.setup=false"), warnings);
     }
 
     @Test
@@ -228,7 +264,7 @@ public class WindowsSetupConsentTest {
         assertSystemUntouched(system);
         assertTrue(failure.getMessage().contains("-Ddocker.allow.system.changes=true"), failure.getMessage());
         assertTrue(failure.getMessage().contains("echo \"#$(id -u) ALL=(ALL) NOPASSWD: /usr/bin/dockerd\""
-                + " | sudo tee -a /etc/sudoers.d/dockerd"), failure.getMessage());
+                + " | sudo tee /etc/sudoers.d/docker-java-dockerd"), failure.getMessage());
     }
 
     @Test
@@ -252,7 +288,7 @@ public class WindowsSetupConsentTest {
 
         assertEquals(Collections.singletonList(WRITE_DOCKERD_RULE), system.rootCommands());
         assertTrue(failure.getMessage().contains("/etc/sudoers.d/dockerd already exists"), failure.getMessage());
-        assertTrue(failure.getMessage().contains("sudo tee -a"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("sudo tee /etc/sudoers.d/docker-java-dockerd"), failure.getMessage());
     }
 
     @ParameterizedTest
