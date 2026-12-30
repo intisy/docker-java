@@ -138,11 +138,11 @@ public class WslRunningDockerTest {
     }
 
     private static String info(String id) {
-        return "{\"ID\":\"" + id + "\",\"Containers\":1,\"DockerRootDir\":\"/var/lib/docker\",\"Name\":\"my-pc\",\"ServerVersion\":\"29.0\"}";
+        return "{\"ID\":\"" + id + "\",\"RegistryConfig\":{\"IndexConfigs\":{\"docker.io\":{\"Name\":\"docker.io\"}}},\"DockerRootDir\":\"/var/lib/docker\",\"Name\":\"my-pc\",\"ServerVersion\":\"29.0\"}";
     }
 
     @ParameterizedTest
-    @CsvSource({"'', AB:CD", "'{\"ID\":\"AB:CD\"}', AB:CD", "docker, EF:GH", "docker, ''"})
+    @CsvSource({"'', AB:CD", "<html>, AB:CD", "'{\"ID\":null}', AB:CD", "'{\"ID\":\"AB:CD\"}', AB:CD", "docker, EF:GH", "docker, ''"})
     @DisplayName("with consent but with port 2375 taken by no Docker, or by another one, the error says so")
     void namesTakenPort(String answer, String idBehindSocket) {
         FakeSystem system = system(SERVICE).answer("/var/run/docker.sock ]", 0, idBehindSocket);
