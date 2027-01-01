@@ -1,0 +1,14 @@
+{
+  "format": 4,
+  "name": "docker-java",
+  "description": "Docker-java provides a standalone Docker server for Java.",
+  "topics": [
+    "docker",
+    "docker-java",
+    "docker-java-client",
+    "docker-java-server",
+    "gradle",
+    "java",
+    "maven"
+  ]
+}
