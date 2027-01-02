@@ -1,0 +1,62 @@
+{
+  "jobs": {
+    "change": {
+      "on": {
+        "push": [
+          "any"
+        ],
+        "pull": true,
+        "manual": true
+      },
+      "does": "check"
+    },
+    "test": {
+      "on": {
+        "push": [
+          "any"
+        ],
+        "pull": true,
+        "manual": true
+      },
+      "needs": [
+        "change"
+      ],
+      "systems": [
+        "linux-x64",
+        "windows-x64"
+      ],
+      "minutes": 45,
+      "tools": {
+        "jdk": "17.0.21.1+2"
+      },
+      "run": [
+        {
+          "run": [
+            "sh",
+            "gradlew",
+            "ciTest",
+            "--no-daemon",
+            "--stacktrace"
+          ],
+          "systems": [
+            "linux-x64"
+          ]
+        },
+        {
+          "run": [
+            "cmd",
+            "/d",
+            "/c",
+            "gradlew.bat",
+            "ciTest",
+            "--no-daemon",
+            "--stacktrace"
+          ],
+          "systems": [
+            "windows-x64"
+          ]
+        }
+      ]
+    }
+  }
+}
